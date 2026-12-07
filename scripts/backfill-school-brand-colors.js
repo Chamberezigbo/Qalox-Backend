@@ -15,12 +15,19 @@ async function backfillSchoolBrandColors() {
   try {
     console.log("🎨 Backfilling brand colors for existing schools...");
 
+    // `--recompute` re-reads every school's logo, not just the ones with no
+    // colour yet. Run it once after the extraction algorithm changes so schools
+    // coloured by the old one are re-derived. It only ever writes a colour it
+    // actually found: a logo with no usable colour keeps whatever it had.
+    const recompute = process.argv.includes("--recompute");
     const schools = await prisma.school.findMany({
-      where: { brandColor: null, logoUrl: { not: null } },
-      select: { id: true, name: true, logoUrl: true },
+      where: recompute ? { logoUrl: { not: null } } : { brandColor: null, logoUrl: { not: null } },
+      select: { id: true, name: true, logoUrl: true, brandColor: true },
     });
 
-    console.log(`Found ${schools.length} school(s) needing a brand color.`);
+    console.log(
+      `Found ${schools.length} school(s) ${recompute ? "to recompute" : "needing a brand color"}.`,
+    );
 
     let updated = 0;
     let skipped = 0;
@@ -43,8 +50,14 @@ async function backfillSchoolBrandColors() {
           continue;
         }
 
+        if (brandColor === school.brandColor) {
+          console.log(`  = "${school.name}" unchanged (${brandColor})`);
+          skipped++;
+          continue;
+        }
+
         await prisma.school.update({ where: { id: school.id }, data: { brandColor } });
-        console.log(`  ✓ "${school.name}" → ${brandColor}`);
+        console.log(`  ✓ "${school.name}" ${school.brandColor ?? "(none)"} → ${brandColor}`);
         updated++;
       } catch (err) {
         console.error(`  ✗ Failed for "${school.name}":`, err.message);
