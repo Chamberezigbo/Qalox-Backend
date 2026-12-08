@@ -42,6 +42,7 @@ const {
 const {
   createCoupon,
   getCoupons,
+  updateCoupon,
   deactivateCoupon,
   deleteCoupon,
 } = require("../../controller/superadmin/CouponController");
@@ -205,6 +206,7 @@ router.post("/billing/schools/:schoolId/grant-credits", authenticateSuperAdminJW
 router.post("/billing/schools/:schoolId/deduct-credits", authenticateSuperAdminJWT, deductSchoolCredits);
 router.post("/billing/coupons", authenticateSuperAdminJWT, createCoupon);
 router.get("/billing/coupons", authenticateSuperAdminJWT, getCoupons);
+router.patch("/billing/coupons/:id", authenticateSuperAdminJWT, updateCoupon);
 router.patch("/billing/coupons/:id/deactivate", authenticateSuperAdminJWT, deactivateCoupon);
 router.delete("/billing/coupons/:id", authenticateSuperAdminJWT, deleteCoupon);
 
