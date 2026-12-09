@@ -111,6 +111,19 @@ exports.assignTeacherSchema = Joi.object({
   subjectId: Joi.number().integer().required(),
 });
 
+// The full list of class + subject pairs one teacher teaches (an empty list removes them all).
+exports.setStaffAssignmentsSchema = Joi.object({
+  assignments: Joi.array()
+    .items(
+      Joi.object({
+        classId: Joi.number().integer().required(),
+        subjectId: Joi.number().integer().required(),
+      })
+    )
+    .max(500)
+    .required(),
+});
+
 // ✅ Validation schema for creating/updating classes
 exports.classSchema = Joi.object({
   name: Joi.string().max(100).required(),

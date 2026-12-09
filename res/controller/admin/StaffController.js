@@ -684,3 +684,130 @@ exports.reassignTeacher = async (req, res, next) => {
     next(error);
   }
 }
+
+/**
+ * PUT /api/admin/staff/:staffId/assignments
+ * Body: { assignments: [{ classId, subjectId }, ...] }
+ *
+ * Sets the whole list of class + subject pairs a teacher teaches. Pairs already
+ * on the teacher are left exactly as they are, pairs missing from the list are
+ * removed, and new pairs are added, all in one transaction, so an edit applies
+ * completely or not at all. (Assigning one pair at a time can add, but nothing
+ * else could remove an assignment.)
+ *
+ * A campus-restricted admin only changes assignments to classes in their own
+ * campuses; a teacher's assignments to other campuses' classes are left alone.
+ */
+exports.setStaffAssignments = async (req, res, next) => {
+  try {
+    const schoolId = req.schoolId;
+    const staffId = Number(req.params.staffId);
+    if (!Number.isInteger(staffId)) {
+      return res.status(400).json({ success: false, message: "Invalid staff id" });
+    }
+
+    const staff = await prisma.staff.findFirst({
+      where: campusScope.withScope({ id: staffId, schoolId }, campusScope.staffWhere(req)),
+      select: { id: true, schoolId: true },
+    });
+    if (!staff) return res.status(404).json({ success: false, message: "Staff not found" });
+
+    // The list as a set: the same pair twice means once.
+    const wanted = new Map();
+    for (const { classId, subjectId } of req.body.assignments) {
+      wanted.set(`${classId}:${subjectId}`, { classId: Number(classId), subjectId: Number(subjectId) });
+    }
+    const pairs = [...wanted.values()];
+
+    // Every class and subject named must belong to this school (and the admin's campuses).
+    const classIds = [...new Set(pairs.map((p) => p.classId))];
+    const subjectIds = [...new Set(pairs.map((p) => p.subjectId))];
+    const [classes, subjects] = await Promise.all([
+      classIds.length
+        ? prisma.class.findMany({
+            where: campusScope.withScope({ id: { in: classIds }, schoolId }, campusScope.classWhere(req)),
+            select: { id: true, name: true },
+          })
+        : [],
+      subjectIds.length
+        ? prisma.subject.findMany({
+            where: campusScope.withScope({ id: { in: subjectIds }, schoolId }, campusScope.subjectWhere(req)),
+            select: { id: true, name: true },
+          })
+        : [],
+    ]);
+    if (classes.length !== classIds.length) {
+      return res.status(404).json({ success: false, message: "Class not found" });
+    }
+    if (subjects.length !== subjectIds.length) {
+      return res.status(404).json({ success: false, message: "Subject not found" });
+    }
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      const existing = await tx.teacherAssignment.findMany({ where: { staffId } });
+
+      // Rows for classes this admin cannot reach are not theirs to remove.
+      let reachable = null; // null = everything
+      if (campusScope.isRestricted(req)) {
+        const own = await tx.class.findMany({
+          where: campusScope.withScope(
+            { id: { in: existing.map((r) => r.classId).filter((id) => id != null) }, schoolId },
+            campusScope.classWhere(req)
+          ),
+          select: { id: true },
+        });
+        reachable = new Set(own.map((c) => c.id));
+      }
+
+      const kept = new Set();
+      const removeIds = [];
+      for (const row of existing) {
+        if (reachable && !reachable.has(row.classId)) continue;
+        const key = `${row.classId}:${row.subjectId}`;
+        if (wanted.has(key) && !kept.has(key)) kept.add(key); // the first row for a wanted pair stays
+        else removeIds.push(row.id); // not wanted any more, or a repeat of one that stays
+      }
+      const toAdd = pairs.filter((p) => !kept.has(`${p.classId}:${p.subjectId}`));
+
+      if (removeIds.length) await tx.teacherAssignment.deleteMany({ where: { id: { in: removeIds }, staffId } });
+      if (toAdd.length) await tx.teacherAssignment.createMany({ data: toAdd.map((p) => ({ staffId, ...p })) });
+
+      return { removed: removeIds.length, added: toAdd, kept: kept.size };
+    });
+
+    // One note to the teacher, not one per pair — fire-and-forget like assignTeacher.
+    if (outcome.added.length || outcome.removed) {
+      const className = new Map(classes.map((c) => [c.id, c.name]));
+      const subjectName = new Map(subjects.map((s) => [s.id, s.name]));
+      const parts = [];
+      if (outcome.added.length) {
+        parts.push(
+          `Added: ${outcome.added.map((p) => `${subjectName.get(p.subjectId)} (${className.get(p.classId)})`).join(", ")}.`
+        );
+      }
+      if (outcome.removed) parts.push(`${outcome.removed} removed.`);
+      createNotification({
+        recipientType: "teacher",
+        recipientId: staff.id,
+        schoolId: staff.schoolId,
+        title: "Your class assignments changed",
+        message: parts.join(" "),
+        type: "assignment",
+      });
+    }
+
+    const assignments = await prisma.teacherAssignment.findMany({
+      where: { staffId },
+      include: { class: { select: { id: true, name: true } }, subject: { select: { id: true, name: true } } },
+      orderBy: { id: "asc" },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Assignments updated",
+      data: { added: outcome.added.length, removed: outcome.removed, unchanged: outcome.kept, assignments },
+    });
+  } catch (error) {
+    next(error);
+  }
+};

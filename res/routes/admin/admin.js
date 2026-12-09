@@ -124,7 +124,8 @@ const {
   createStaff, updateStaff,
   getStaffDetails, assignTeacher,
   getAllStaff, deleteStaff,
-  reassignTeacher, bulkCreateStaff
+  reassignTeacher, bulkCreateStaff,
+  setStaffAssignments
 } = require("../../controller/admin/StaffController")
 
 const {
@@ -169,6 +170,7 @@ const {
   staffSchema,
   editStaffSchema,
   assignTeacherSchema,
+  setStaffAssignmentsSchema,
   classSchema,
   classGroupSchema
 } = require("../../schemas/adminSchemas");
@@ -298,7 +300,8 @@ router.get("/staff/:staffId", auth.authenticateSchoolLevelAdmin, auth.requirePer
 router.post('/staff/assign-teacher', validate(assignTeacherSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, assignTeacher);
 router.get("/staff", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, getAllStaff);
 router.delete("/staff/:staffId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, deleteStaff);
-router.patch("/staff/reassign-teacher/:assignmentId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, reassignTeacher);
+router.put("/staff/:staffId/assignments", validate(setStaffAssignmentsSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, setStaffAssignments);
+router.patch("/staff/reassign-teacher/:assignmentId",auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, reassignTeacher);
 router.post("/staff/bulk-upload", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, bulkCreateStaff);
 
 // Fee management routes — sub-admins need PERMISSIONS.FEES_MANAGE; head admins always pass
