@@ -156,6 +156,29 @@ async function classmateIdsForSession(client, { classId, sessionId, classGroupId
   return [...new Set([...enrolled.map((e) => e.studentId), ...legacy.map((s) => s.id)])];
 }
 
+/** Free text from a column, trimmed. Blank is the same as missing, so the card leaves the line out. */
+function cleanText(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text === "" ? null : text;
+}
+
+/**
+ * The address, phone number and email printed under the school's name on a
+ * report card: what the school gave when it registered. Anything not on file
+ * is null, never an empty string or a placeholder.
+ */
+async function loadSchoolContact(client, schoolId) {
+  const school = await client.school.findUnique({
+    where: { id: schoolId },
+    select: { address: true, phoneNumber: true, email: true },
+  });
+  return {
+    address: cleanText(school?.address),
+    phone: cleanText(school?.phoneNumber),
+    email: cleanText(school?.email),
+  };
+}
+
 module.exports = {
   orderTerms,
   resumptionDateFor,
@@ -163,4 +186,5 @@ module.exports = {
   promotionLabel,
   loadSessionSummary,
   classmateIdsForSession,
+  loadSchoolContact,
 };

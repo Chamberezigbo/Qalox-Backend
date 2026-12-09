@@ -7,6 +7,7 @@ const {
     resumptionDateFor,
     loadSessionSummary,
     classmateIdsForSession,
+    loadSchoolContact,
     orderTerms
 } = require("../util/reportCardContext");
 
@@ -1695,9 +1696,11 @@ export class AssessmentService {
             schoolId,
             campusId: effectiveCampusId(student)
         });
-        const [schoolLogo, schoolStamp] = await Promise.all([
+        const [schoolLogo, schoolStamp, schoolContact] = await Promise.all([
             schoolMediaUrl(school?.logoUrl),
-            schoolMediaUrl(school?.stampUrl)
+            schoolMediaUrl(school?.stampUrl),
+            // The address, phone and email the school registered with, for the card's heading.
+            loadSchoolContact(prisma, schoolId)
         ]);
 
         // Fetch class subjects
@@ -1957,7 +1960,10 @@ export class AssessmentService {
             school: {
                 name: school?.name ?? null,
                 logoUrl: schoolLogo,
-                stampUrl: schoolStamp
+                stampUrl: schoolStamp,
+                address: schoolContact.address,
+                phone: schoolContact.phone,
+                email: schoolContact.email
             },
             studentInformation: {
                 id: student.id,
@@ -1984,6 +1990,9 @@ export class AssessmentService {
                 averageScore,
                 classPosition: classPosition === null ? null : `${classPosition}`,
                 showPosition,
+                // How many were ranked, so "3" reads "3 of 25". Only worked out when
+                // positions are shown; otherwise nobody was ranked.
+                classSize: showPosition && classStudentScores.length > 0 ? classStudentScores.length : null,
                 overallGrade: overallGrade?.grade ?? "N/A",
                 sessionLength: allTerms.length,
                 subjectCount: subjects.length

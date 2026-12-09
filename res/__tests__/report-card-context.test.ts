@@ -4,6 +4,7 @@ const {
   isLastPublishedTerm,
   promotionLabel,
   loadSessionSummary,
+  loadSchoolContact,
 } = require("../util/reportCardContext");
 
 const term = (id: number, day: number, resumption: string | null = null) => ({
@@ -100,6 +101,35 @@ describe("loadSessionSummary", () => {
     expect(out.promotion).toBeNull();
     expect(out.sessionAverage).toBe(70);
     expect(c.promotionRunItem.findFirst.mock.calls[0][0].where.run.undoneAt).toBeNull();
+  });
+});
+
+describe("loadSchoolContact", () => {
+  const clientWith = (row: unknown) => ({ school: { findUnique: jest.fn().mockResolvedValue(row) } });
+
+  it("returns the address, phone and email the school registered with", async () => {
+    const c = clientWith({ address: "12 Unity Road, Lagos", phoneNumber: "08012345678", email: "info@oak.test" });
+    expect(await loadSchoolContact(c, 7)).toEqual({
+      address: "12 Unity Road, Lagos",
+      phone: "08012345678",
+      email: "info@oak.test",
+    });
+    // Only this school's row, and only the three columns the card prints.
+    expect(c.school.findUnique).toHaveBeenCalledWith({
+      where: { id: 7 },
+      select: { address: true, phoneNumber: true, email: true },
+    });
+  });
+
+  it("trims the text, and treats blank as not on file", async () => {
+    const c = clientWith({ address: "  12 Unity Road  ", phoneNumber: "   ", email: "" });
+    expect(await loadSchoolContact(c, 7)).toEqual({ address: "12 Unity Road", phone: null, email: null });
+  });
+
+  it("is all null when the school has nothing on file or cannot be found", async () => {
+    const none = { address: null, phone: null, email: null };
+    expect(await loadSchoolContact(clientWith({ address: null, phoneNumber: null, email: null }), 7)).toEqual(none);
+    expect(await loadSchoolContact(clientWith(null), 7)).toEqual(none);
   });
 });
 
