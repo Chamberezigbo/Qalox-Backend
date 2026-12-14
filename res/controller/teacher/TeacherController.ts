@@ -132,7 +132,8 @@ export class TeacherController {
                 subjectId: Number(subjectId),
                 academicSessionId: Number(academicSessionId),
                 termId: req.body.termId ? Number(req.body.termId) : undefined,
-                classGroupId: req.body.classGroupId ? Number(req.body.classGroupId) : undefined,
+                // 0 is the Ungrouped-students lane, so test "was it sent" (!= null), never truthiness.
+                classGroupId: req.body.classGroupId != null ? Number(req.body.classGroupId) : undefined,
                 recipientStaffId: req.body.recipientStaffId ? Number(req.body.recipientStaffId) : undefined,
                 // Strictly `true`: anything else (a string, a missing field) must
                 // not switch off the missing-scores check by accident.
@@ -212,7 +213,8 @@ export class TeacherController {
                 classId: Number(classId),
                 academicSessionId: Number(academicSessionId),
                 termId: req.body.termId ? Number(req.body.termId) : undefined,
-                classGroupId: req.body.classGroupId ? Number(req.body.classGroupId) : undefined,
+                // 0 is the Ungrouped-students lane, so test "was it sent" (!= null), never truthiness.
+                classGroupId: req.body.classGroupId != null ? Number(req.body.classGroupId) : undefined,
                 recipientStaffId: req.body.recipientStaffId ? Number(req.body.recipientStaffId) : undefined
             });
 
