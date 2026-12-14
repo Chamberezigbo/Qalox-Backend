@@ -169,7 +169,7 @@ docs: update assessment system architecture guide
 /explore              → Search for patterns
 /plan                 → Understand design decisions
 Read docs/            → Check documentation
-Check DECISIONS.md    → Review architectural choices
+Check docs/DECISIONS.md → Review architectural choices
 ```
 
 ---
