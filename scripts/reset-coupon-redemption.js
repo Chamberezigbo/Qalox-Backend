@@ -2,11 +2,12 @@
  * Clears a school's coupon redemption record so they can redeem another
  * coupon during testing.
  *
- * CouponRedemption has @@unique([schoolId]) by design — "one coupon
- * redemption per school, ever" (see prisma/schema.prisma) — which is the
- * correct anti-abuse rule for real schools and is NOT changed by this
- * script. This only deletes the redemption row for one named (test) school
- * so the same account can go through the redeem flow again.
+ * Since migration 20261214020000 a school may redeem again on its own once
+ * its earlier free period has elapsed, so this script is only needed to
+ * re-test redemption while a school's free days are still running. It
+ * deletes the redemption rows for one named (test) school; note the redeem
+ * endpoint will still refuse while free access is active, whatever this
+ * script clears.
  *
  * Note: this clears the redemption record only. It does not revert the free
  * days or plan the earlier redemption already granted — check Current Plan

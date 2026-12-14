@@ -87,9 +87,11 @@ exports.selectPlan = async (req, res, next) => {
 /**
  * POST /api/admin/billing/redeem-coupon
  * School admin redeems a launch-campaign coupon code for N free days on the
- * coupon's plan. One redemption per school, ever; blocked if the school
- * already has a paid ("active") subscription, to prevent using a coupon to
- * downgrade off a paid plan.
+ * coupon's plan. A school may redeem again once its earlier free period has
+ * elapsed (each redemption consumes one of the coupon's maxRedemptions);
+ * blocked while free access is still running, so free days can't be
+ * stacked, and blocked if the school already has a paid ("active")
+ * subscription, to prevent using a coupon to downgrade off a paid plan.
  */
 exports.redeemCoupon = async (req, res, next) => {
   try {
@@ -111,14 +113,16 @@ exports.redeemCoupon = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "This coupon has reached its redemption limit", code: "COUPON_EXHAUSTED" });
     }
 
-    const alreadyRedeemed = await prisma.couponRedemption.findUnique({ where: { schoolId } });
-    if (alreadyRedeemed) {
-      return res.status(400).json({ success: false, message: "This school has already redeemed a coupon", code: "ALREADY_REDEEMED" });
-    }
-
     const existingSubscription = await prisma.schoolSubscription.findFirst({ where: { schoolId }, orderBy: { createdAt: "desc" } });
     if (existingSubscription?.status === "active") {
       return res.status(400).json({ success: false, message: "This school already has a paid plan — a coupon can't replace it", code: "ALREADY_PAID" });
+    }
+    if (existingSubscription?.status === "trial" && existingSubscription.trialEndsAt && existingSubscription.trialEndsAt > new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: `Your free access runs until ${existingSubscription.trialEndsAt.toISOString().slice(0, 10)} — you can redeem a coupon again after it ends`,
+        code: "FREE_ACCESS_ACTIVE",
+      });
     }
 
     const subscription = await prisma.$transaction(async (tx) => {
@@ -142,6 +146,8 @@ exports.redeemCoupon = async (req, res, next) => {
     });
   } catch (err) {
     if (err.code === "P2002") {
+      // Only possible while a database still has the old one-redemption-per-
+      // school unique index (migration 20261214020000 not yet applied).
       return res.status(400).json({ success: false, message: "This school has already redeemed a coupon", code: "ALREADY_REDEEMED" });
     }
     logger.error("[ADMIN_BILLING] Failed to redeem coupon", { error: err.message });
