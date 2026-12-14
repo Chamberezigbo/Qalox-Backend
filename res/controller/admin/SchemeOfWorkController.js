@@ -139,6 +139,72 @@ exports.listTermsForSchemes = async (req, res, next) => {
   }
 };
 
+// A class + subject pair as one comparable value, for telling which pairs are in a list and which are not.
+const pairKey = ({ classId, subjectId }) => `${classId}:${subjectId}`;
+
+/**
+ * GET /api/admin/scheme-of-work/stats
+ *
+ * { success, data: { term: { id, name } | null, totalSlots, covered, missing } }
+ *
+ * How far this term's scheme-of-work upload has got. A slot is one class + subject the school
+ * teaches (a ClassSubject row). It is covered when an active scheme of work exists for that class
+ * and subject in the active term, and missing when none does: teachers cannot generate lesson
+ * notes, exam questions or tests for a missing slot. covered + missing is always totalSlots.
+ *
+ * Counts only what the admin's own campuses hold (a head admin's scope is the whole school). The
+ * scope is req.campusIds, set by attachSchoolId from the database, and the query string is never
+ * read. A school with no active term answers term: null and zeros.
+ *
+ * Registered before GET /scheme-of-work/:id, which would otherwise take "stats" for a scheme's id.
+ */
+exports.getSchemeOfWorkStats = async (req, res, next) => {
+  try {
+    const schoolId = Number(req.schoolId);
+    if (!schoolId) return res.status(400).json({ success: false, message: "School ID is required" });
+
+    // The term uploadSchemeOfWork falls back to when none is named: the school's latest active one.
+    const term = await prisma.academicTerm.findFirst({
+      where: { schoolId, isActive: true },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, name: true },
+    });
+    if (!term) {
+      return res.status(200).json({ success: true, data: { term: null, totalSlots: 0, covered: 0, missing: 0 } });
+    }
+
+    // Lean lists of ids, no rows with their files or text. The schemes are narrowed to the admin's
+    // classes the way GET /scheme-of-work narrows them, so both read the same set.
+    const [slots, schemes] = await Promise.all([
+      prisma.classSubject.findMany({
+        where: { class: campusScope.withScope({ schoolId }, campusScope.classWhere(req)) },
+        select: { classId: true, subjectId: true },
+      }),
+      prisma.schemeOfWork.findMany({
+        where: { schoolId, academicTermId: term.id, status: "active", ...campusScope.viaClass(req) },
+        select: { classId: true, subjectId: true },
+      }),
+    ]);
+
+    // Prisma cannot ask "pairs with no matching row in another table", so it is answered here. A scheme
+    // for a pair that is not a slot (an admin may upload one) is in the set but matches no slot.
+    const uploaded = new Set(schemes.map(pairKey));
+    const covered = slots.filter((slot) => uploaded.has(pairKey(slot))).length;
+
+    res.status(200).json({
+      success: true,
+      data: {
+        term: { id: term.id, name: term.name },
+        totalSlots: slots.length,
+        covered,
+        missing: slots.length - covered,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 /** GET /api/admin/scheme-of-work/:id */
 exports.getSchemeOfWork = async (req, res, next) => {
   try {

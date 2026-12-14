@@ -2,6 +2,7 @@ const prisma = require('../../util/prisma');
 const { classTeacherProblem } = require('../../util/classTeacher');
 const { createNotification } = require('../../util/notify');
 const campusScope = require('../../util/campusScope');
+const Workflow = require('../../Services/ResultWorkflowService');
 
 // ✅ Create a new class
 exports.createClass = async (req, res, next) => {
@@ -106,6 +107,34 @@ exports.getAllClasses = async (req, res, next) => {
       success: true,
       count: classes.length,
       classes,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// The totals above the Classes page: the classes and class groups the admin manages, and how
+// many of them still have no class teacher.
+exports.getClassStats = async (req, res, next) => {
+  try {
+    const schoolId = req.schoolId;
+    // The admin's own campuses only; nothing in the query string can change this scope.
+    const scope = campusScope.classWhere(req);
+    const inScope = campusScope.withScope({ schoolId }, scope);
+
+    const [total, groups, lackingTeacher] = await Promise.all([
+      prisma.class.count({ where: inScope }),
+      // A group is in scope through its class, as in getClassGroups.
+      prisma.classGroup.count({ where: { class: inScope } }),
+      // The very function behind the "no class teacher" banner on Generate Result, so the two
+      // screens cannot disagree: one entry for each class or class group without one. It is the
+      // costly part of this call: it reads each class's groups and students, class by class.
+      Workflow.classesWithoutClassTeacher({ schoolId, classScope: scope }),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: { total, groups, withoutClassTeacher: lackingTeacher.length },
     });
   } catch (err) {
     next(err);

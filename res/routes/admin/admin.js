@@ -7,6 +7,7 @@ const {
   loginAdmin,
   forgotPassword,
   resetPassword,
+  changePassword,
   getSchoolAdmins,
   updateAdmin,
   deleteAdmin,
@@ -43,6 +44,7 @@ const {
   listSchemesOfWork,
   getSchemeOfWork,
   listTermsForSchemes,
+  getSchemeOfWorkStats,
   deleteSchemeOfWork,
   getAiCredits,
 } = require("../../controller/admin/SchemeOfWorkController");
@@ -100,10 +102,13 @@ const classNamingController = require("../../controller/admin/ClassNamingControl
 const attendanceOverviewController = require("../../controller/admin/AttendanceOverviewController");
 const feeCollectionController = require("../../controller/admin/FeeCollectionController");
 const feeSetupController = require("../../controller/admin/FeeSetupController");
+const studentRosterController = require("../../controller/admin/StudentRosterController");
+const staffRosterController = require("../../controller/admin/StaffRosterController");
 
 const {
   createClass,
   getAllClasses,
+  getClassStats,
   deleteClass,
   createClassGroup,
   getClassGroups,
@@ -131,6 +136,7 @@ const {
 const {
   createSubject,
   getAllSubjects,
+  getSubjectStats,
   editSubject,
   deleteSubject
 } = require("../../controller/admin/SubjectController");
@@ -165,6 +171,7 @@ const validate = require("../../middleware/validator");
 const {
   createAdminSchema,
   loginSchema,
+  changePasswordSchema,
   updateAdminSchema,
   studentSchema,
   staffSchema,
@@ -172,7 +179,8 @@ const {
   assignTeacherSchema,
   setStaffAssignmentsSchema,
   classSchema,
-  classGroupSchema
+  classGroupSchema,
+  updateRemarkSchemeSchema
 } = require("../../schemas/adminSchemas");
 
 const auth = require("../../middleware/authenticateSuperAdmin");
@@ -184,6 +192,9 @@ router.post("/create", validate(createAdminSchema), createAdmin);
 router.post("/login", validate(loginSchema), loginAdmin);
 router.post("/forgot-password", forgotPassword);
 router.post("/reset-password", resetPassword);
+// Any school-level admin, sub-admins included, changing their own password. It only
+// ever touches the signed-in admin's own record, so no school or permission is needed.
+router.patch("/change-password", auth.authenticateSchoolLevelAdmin, validate(changePasswordSchema), changePassword);
 
 router.get("/school-admins", auth.authenticateSuperAdmin, auth.attachSchoolId, getSchoolAdmins);
 router.put("/:id", validate(updateAdminSchema), auth.authenticateSuperAdmin, auth.attachSchoolId, updateAdmin);
@@ -214,6 +225,9 @@ router.patch("/notifications/read-all", auth.authenticateSchoolLevelAdmin, notif
 
 // Student routes — sub-admins need PERMISSIONS.STUDENTS_MANAGE; head admins always pass
 router.get("/students", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STUDENTS_MANAGE), auth.attachSchoolId, getStudentDetails);
+// The totals above the list and the list as a spreadsheet: same gate as the list itself.
+router.get("/students/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STUDENTS_MANAGE), auth.attachSchoolId, studentRosterController.getStudentStats);
+router.get("/students/export", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STUDENTS_MANAGE), auth.attachSchoolId, studentRosterController.exportStudents);
 router.post("/student/create",
   upload.single("passport"),
   validate(studentSchema),
@@ -240,6 +254,7 @@ router.get("/promotion/runs", auth.authenticateSuperAdmin, auth.attachSchoolId, 
 router.post("/promotion/runs/:id/undo", auth.authenticateSuperAdmin, auth.attachSchoolId, promotionController.undo);
 router.get("/attendance/teachers", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, attendanceOverviewController.listTeachers);
 router.get("/attendance/broadsheet", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, attendanceOverviewController.broadsheet);
+router.get("/attendance/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, attendanceOverviewController.stats);
 const staffAttendanceController = require("../../controller/StaffAttendanceController");
 router.get("/staff-attendance/board", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_ATTENDANCE_MANAGE), auth.attachSchoolId, staffAttendanceController.admin.board);
 router.get("/staff-attendance/review", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_ATTENDANCE_MANAGE), auth.attachSchoolId, staffAttendanceController.admin.review);
@@ -296,6 +311,10 @@ router.delete("/sub-admins/:id", auth.authenticateSuperAdmin, auth.attachSchoolI
 // Staff routes — sub-admins need PERMISSIONS.STAFF_MANAGE; head admins always pass
 router.post("/staff/create", validate(staffSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, createStaff);
 router.patch("/staff/:staffId", validate(editStaffSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, updateStaff);
+// The totals above the list and the list as a spreadsheet: same gate as the list itself. They
+// MUST stay above GET /staff/:staffId, which would otherwise take "stats" and "export" for a staff id.
+router.get("/staff/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, staffRosterController.getStaffStats);
+router.get("/staff/export", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, staffRosterController.exportStaff);
 router.get("/staff/:staffId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, getStaffDetails);
 router.post('/staff/assign-teacher', validate(assignTeacherSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, assignTeacher);
 router.get("/staff", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STAFF_MANAGE), auth.attachSchoolId, getAllStaff);
@@ -361,6 +380,9 @@ router.get("/analytics/campuses", auth.authenticateSchoolLevelAdmin, auth.requir
 // Class routes — sub-admins need PERMISSIONS.CLASSES_MANAGE; head admins always pass
 router.post("/classes/create", validate(classSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.CLASSES_MANAGE), auth.attachSchoolId, createClass);
 router.get("/classes", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.CLASSES_MANAGE), auth.attachSchoolId, getAllClasses);
+// The totals above the Classes page: same gate as the list itself. The only parameter route under
+// /classes is a DELETE, so no GET route can take "stats" for a class id.
+router.get("/classes/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.CLASSES_MANAGE), auth.attachSchoolId, getClassStats);
 router.delete("/classes/:classId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.CLASSES_MANAGE), auth.attachSchoolId, deleteClass);
 router.post("/class-groups/create", validate(classGroupSchema), auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.CLASSES_MANAGE), auth.attachSchoolId, createClassGroup);
 router.get("/class-groups", auth.authenticateSchoolLevelAdmin, auth.requirePermission([PERMISSIONS.CLASSES_MANAGE, PERMISSIONS.STUDENTS_MANAGE]), auth.attachSchoolId, getClassGroups);
@@ -372,6 +394,8 @@ router.patch("/class-group/update/:groupId", auth.authenticateSchoolLevelAdmin, 
 router.post("/scheme-of-work", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SCHEME_OF_WORK_MANAGE), auth.attachSchoolId, uploadSchemeOfWork.array("files"), uploadSchemeOfWorkDocument);
 router.get("/scheme-of-work", auth.authenticateSchoolLevelAdmin, auth.requirePermission([PERMISSIONS.SCHEME_OF_WORK_MANAGE, PERMISSIONS.CLASSES_MANAGE]), auth.attachSchoolId, listSchemesOfWork);
 router.get("/scheme-of-work/terms", auth.authenticateSchoolLevelAdmin, auth.requirePermission([PERMISSIONS.SCHEME_OF_WORK_MANAGE, PERMISSIONS.CLASSES_MANAGE]), auth.attachSchoolId, listTermsForSchemes);
+// How much of this term's scheme-of-work upload is done. MUST stay above GET /scheme-of-work/:id, which would otherwise take "stats" for a scheme's id.
+router.get("/scheme-of-work/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission([PERMISSIONS.SCHEME_OF_WORK_MANAGE, PERMISSIONS.CLASSES_MANAGE]), auth.attachSchoolId, getSchemeOfWorkStats);
 router.get("/scheme-of-work/:id", auth.authenticateSchoolLevelAdmin, auth.requirePermission([PERMISSIONS.SCHEME_OF_WORK_MANAGE, PERMISSIONS.CLASSES_MANAGE]), auth.attachSchoolId, getSchemeOfWork);
 router.delete("/scheme-of-work/:id", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SCHEME_OF_WORK_MANAGE), auth.attachSchoolId, deleteSchemeOfWork);
 
@@ -397,6 +421,8 @@ router.post("/campus/:campusId/assign-records", auth.authenticateSuperAdmin, aut
 // Subject routes — sub-admins need PERMISSIONS.SUBJECTS_MANAGE; head admins always pass
 router.post("/subject/create", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SUBJECTS_MANAGE), auth.attachSchoolId, createSubject);
 router.get("/subjects", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SUBJECTS_MANAGE), auth.attachSchoolId, getAllSubjects);
+// The gaps counted above the subject list: same gate as the list itself.
+router.get("/subjects/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SUBJECTS_MANAGE), auth.attachSchoolId, getSubjectStats);
 router.put("/subject/:subjectId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SUBJECTS_MANAGE), auth.attachSchoolId, editSubject);
 router.delete("/subject/:subjectId", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.SUBJECTS_MANAGE), auth.attachSchoolId, deleteSubject);
 
@@ -438,6 +464,10 @@ router.delete(
 router.post("/remark-scheme/create", auth.authenticateSuperAdmin, auth.attachSchoolId, assessmentController.createRemarkScheme);
 router.post("/remark-scheme/:schemeId/rules", auth.authenticateSuperAdmin, auth.attachSchoolId, assessmentController.addRemarkRules);
 router.get("/remark-scheme", auth.authenticateSuperAdmin, auth.attachSchoolId, assessmentController.getRemarkScheme);
+// Replace or delete the school's remark scheme. These differ from /remark-scheme/create and
+// /remark-scheme/:schemeId/rules by method (and by segments), so neither can catch the other.
+router.put("/remark-scheme/:schemeId", auth.authenticateSuperAdmin, auth.attachSchoolId, validate(updateRemarkSchemeSchema), assessmentController.updateRemarkScheme);
+router.delete("/remark-scheme/:schemeId", auth.authenticateSuperAdmin, auth.attachSchoolId, assessmentController.deleteRemarkScheme);
 
 router.delete(
   "/grading/remark/:ruleId",
@@ -468,6 +498,12 @@ router.delete("/results/published/:publishedResultId/unpublish", auth.authentica
 // Class results compiled by class teachers: read with RESULTS_MANAGE, approve/return with RESULTS_GENERATE (approving publishes)
 router.get("/results/class-submissions", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.list);
 router.get("/results/classes-without-teacher", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.classesWithoutTeacher);
+// The totals above the Generate Result page. RESULTS_MANAGE only, like every other data source on that
+// page (GET /results, /results/class-submissions, /results/classes-without-teacher): a generate-only
+// sub-admin would otherwise see counts for lists they can never open, and a split-permission admin a
+// different campus narrowing on the strip than on the tabs. No GET /results/:param route exists, so
+// "stats" cannot be taken for an id; res/__tests__/stats-routes.test.ts walks the router to keep it that way.
+router.get("/results/stats", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.stats);
 router.get("/results/class-submissions/:id/report-cards.pdf", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.reportCardsPdf);
 router.get("/results/class-submissions/:id/broadsheet.pdf", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.broadsheetPdf);
 router.get("/results/class-submissions/:id", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.RESULTS_MANAGE), auth.attachSchoolId, classSubmissionController.get);

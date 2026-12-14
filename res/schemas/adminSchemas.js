@@ -32,6 +32,21 @@ exports.loginSchema = Joi.object({
   password: Joi.string().required(),
 });
 
+// PATCH /admin/change-password. At least 8 characters, as the reset link asks for.
+// 72 is the most bcrypt reads: anything after that would be silently ignored.
+exports.changePasswordSchema = Joi.object({
+  currentPassword: Joi.string().required().messages({
+    "any.required": "Current password is required",
+    "string.empty": "Current password is required",
+  }),
+  newPassword: Joi.string().min(8).max(72).required().messages({
+    "string.min": "New password must be at least 8 characters",
+    "string.max": "New password must be at most 72 characters",
+    "any.required": "New password is required",
+    "string.empty": "New password is required",
+  }),
+});
+
 exports.studentSchema = Joi.object({
   surname: Joi.string().max(100).required(),
   name: Joi.string().max(100).required(),
@@ -138,4 +153,39 @@ exports.classGroupSchema = Joi.object({
   classId: Joi.number().integer().required(),
   name: Joi.string().max(100).required(), // e.g., "JS1A", "SS2B"
   staffId: Joi.number().integer().allow(null).optional(), // the group's class teacher
+});
+
+// PUT /admin/remark-scheme/:schemeId. The scheme's name and its whole list of rules, which
+// replace whatever is saved. Scores are whole numbers from 0 to 100 (an average is out of
+// 100) and a rule's range must not run backwards.
+//
+// Scores must be real numbers, not "50": the validator checks the body but passes the
+// original on, so nothing here is converted for the handler. For the same reason the text
+// is trimmed where it is saved (AssessmentService.updateRemarkScheme), not here.
+const remarkScore = () => Joi.number().strict().integer().min(0).max(100).required();
+
+const remarkRuleSchema = Joi.object({
+  minScore: remarkScore(),
+  maxScore: remarkScore(),
+  remark: Joi.string().trim().min(1).max(500).required().messages({
+    "any.required": "Every rule needs a remark",
+    "string.empty": "Every rule needs a remark",
+    "string.max": "A remark can be at most 500 characters",
+  }),
+})
+  .custom((rule, helpers) => (rule.minScore > rule.maxScore ? helpers.error("rule.range") : rule))
+  .messages({ "rule.range": "{{#label}} has a minScore greater than its maxScore" });
+
+exports.updateRemarkSchemeSchema = Joi.object({
+  name: Joi.string().trim().min(1).max(100).required().messages({
+    "any.required": "Scheme name is required",
+    "string.empty": "Scheme name is required",
+    "string.max": "Scheme name must be at most 100 characters",
+  }),
+  // No "any.required" here: Joi hands a schema's messages down to everything inside it, so it
+  // would also be shown for a rule's missing minScore, maxScore or remark.
+  rules: Joi.array().items(remarkRuleSchema).min(1).max(50).required().messages({
+    "array.min": "At least one rule is required",
+    "array.max": "A scheme can have at most 50 rules",
+  }),
 });

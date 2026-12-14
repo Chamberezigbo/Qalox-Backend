@@ -606,10 +606,88 @@ export class AssessmentController {
                 return res.status(401).json({ message: "Unauthorized" });
             }
 
-            const data = await this.service.getRemarkScheme(Number(req.schoolId));
+            // A school that has not made a scheme yet gets data: null, not an error.
+            const data = await this.service.findRemarkScheme(Number(req.schoolId));
 
             return res.status(200).json({
                 success: true,
+                data
+            });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    /**
+     * A route id that is a whole number from 1 up to what the database's INT column holds, or
+     * null. The text itself is checked: Number("") is 0 and Number("1e3") is 1000, and a value
+     * too big for the column would reach Prisma and come back as a 500.
+     */
+    private parseSchemeId = (raw: unknown): number | null => {
+        const text = String(raw ?? "");
+        if (!/^\d+$/.test(text)) return null;
+        const id = Number(text);
+        return id >= 1 && id <= 2147483647 ? id : null;
+    };
+
+    updateRemarkScheme = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) {
+                return res.status(401).json({ message: "Unauthorized" });
+            }
+
+            const schemeId = this.parseSchemeId(req.params.schemeId);
+            if (schemeId === null) {
+                return res.status(400).json({ success: false, message: "Invalid scheme id" });
+            }
+
+            // The body was checked by the route's validator (updateRemarkSchemeSchema).
+            const { name, rules } = req.body;
+
+            const data = await this.service.updateRemarkScheme({
+                schemeId,
+                schoolId: Number(req.schoolId),
+                name,
+                rules
+            });
+
+            if (!data) {
+                return res.status(404).json({ success: false, message: "Remark scheme not found" });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: "Remark scheme updated successfully",
+                data
+            });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    deleteRemarkScheme = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) {
+                return res.status(401).json({ message: "Unauthorized" });
+            }
+
+            const schemeId = this.parseSchemeId(req.params.schemeId);
+            if (schemeId === null) {
+                return res.status(400).json({ success: false, message: "Invalid scheme id" });
+            }
+
+            const data = await this.service.deleteRemarkScheme({
+                schemeId,
+                schoolId: Number(req.schoolId)
+            });
+
+            if (!data) {
+                return res.status(404).json({ success: false, message: "Remark scheme not found" });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: "Remark scheme deleted successfully",
                 data
             });
         } catch (err) {

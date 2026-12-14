@@ -321,6 +321,60 @@ exports.resetPassword = async (req, res, next) => {
   }
 };
 
+/**
+ * PATCH /api/admin/change-password
+ * Body: { currentPassword, newPassword }
+ * A signed-in school admin or sub-admin changing their own password. The current
+ * password is asked for again, so a session left open on a shared computer cannot
+ * be used to take the account over.
+ */
+exports.changePassword = async (req, res, next) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+
+    const admin = await prisma.admin.findUnique({
+      where: { id: req.user.id },
+      select: { id: true, password: true },
+    });
+    if (!admin) {
+      return res.status(404).json({ success: false, message: "Admin not found", code: "NOT_FOUND" });
+    }
+
+    const matches = await bcrypt.compare(currentPassword, admin.password);
+    if (!matches) {
+      logger.warn(`[CHANGE_PASSWORD] Wrong current password`, { adminId: admin.id });
+      // 400, not 401: this is a wrong form field, not a sign-in that has expired,
+      // so nothing should treat it as a reason to log the admin out.
+      return res.status(400).json({
+        success: false,
+        message: "Current password is incorrect",
+        code: "INVALID_CURRENT_PASSWORD",
+      });
+    }
+
+    if (newPassword === currentPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be different from your current password",
+        code: "SAME_PASSWORD",
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    await prisma.admin.update({
+      where: { id: admin.id },
+      // A reset link still waiting in their inbox is dropped: the password is settled now.
+      data: { password: hashedPassword, resetPasswordToken: null, resetPasswordExpires: null },
+    });
+
+    logger.info(`[CHANGE_PASSWORD] Password changed`, { adminId: admin.id });
+    res.status(200).json({ success: true, message: "Password changed successfully" });
+  } catch (err) {
+    logger.error(`[CHANGE_PASSWORD] Error`, { error: err.message });
+    next(err);
+  }
+};
+
 exports.getSchoolAdmins = async (req, res, next) => {
   // schoolId now comes from auth middleware (attachSchoolId)
   const schoolId = req.schoolId;
@@ -584,9 +638,10 @@ exports.getOverview = async (req, res, next) => {
       recentExams,
       activeSession
     ] = await Promise.all([
-      prisma.student.count({ where: campusScope.withScope({ schoolId: sid }, studentScope) }),
-      prisma.student.count({ where: campusScope.withScope({ schoolId: sid, gender: "Male" }, studentScope) }),
-      prisma.student.count({ where: campusScope.withScope({ schoolId: sid, gender: "Female" }, studentScope) }),
+      // Current (active) students only, the same people the Students page counts: withdrawn and graduated ones are left out.
+      prisma.student.count({ where: campusScope.withScope({ schoolId: sid, status: "active" }, studentScope) }),
+      prisma.student.count({ where: campusScope.withScope({ schoolId: sid, status: "active", gender: "Male" }, studentScope) }),
+      prisma.student.count({ where: campusScope.withScope({ schoolId: sid, status: "active", gender: "Female" }, studentScope) }),
       prisma.staff.count({ where: campusScope.withScope({ schoolId: sid }, staffScope) }),
       prisma.campus.count({ where: { schoolId: sid, ...(campusScope.isRestricted(req) ? { id: { in: req.campusIds } } : {}) } }),
       prisma.exam.findMany({

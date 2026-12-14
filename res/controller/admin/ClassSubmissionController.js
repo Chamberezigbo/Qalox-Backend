@@ -78,6 +78,15 @@ exports.classesWithoutTeacher = handle(async (req, res) => {
   res.json({ success: true, data: await Workflow.classesWithoutClassTeacher({ schoolId: req.schoolId, classScope: campusScope.classWhere(req) }) });
 });
 
+/**
+ * The totals above the Generate Result page: results waiting for approval, returned, approved
+ * this term, and classes that cannot produce results for want of a grading scheme. The reach
+ * is the admin's own campuses; nothing in the query string can widen or change it.
+ */
+exports.stats = handle(async (req, res) => {
+  res.json({ success: true, data: await Workflow.resultCounts({ schoolId: req.schoolId, classScope: campusScope.classWhere(req) }) });
+});
+
 /** The principal's remark for students, set by the admin. */
 exports.savePrincipalRemarks = handle(async (req, res) => {
   const data = await Workflow.savePrincipalRemarks({

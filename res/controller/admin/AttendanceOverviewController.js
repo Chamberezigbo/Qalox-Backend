@@ -1,11 +1,12 @@
 const prisma = require("../../util/prisma");
 const campusScope = require("../../util/campusScope");
-const { parseIsoDate, weekDays, summarizeStudent } = require("../../util/attendanceWeek");
+const { parseIsoDate, weekDays, summarizeStudent, toIso } = require("../../util/attendanceWeek");
 
 /**
  * Read-only view of the attendance each teacher keeps, for admins.
  *   GET /attendance/teachers     teachers who take attendance, with their classes
  *   GET /attendance/broadsheet   one teacher's class for one week (Monday to Friday)
+ *   GET /attendance/stats        one day's counts across every class: marked, present, late, absent, rate
  * A teacher takes attendance for the classes they are assigned to (see AttendanceService), so
  * that is the list shown here. A campus sub-admin only sees their own campuses' teachers and classes.
  */
@@ -117,6 +118,82 @@ exports.broadsheet = async (req, res, next) => {
         daySummary,
         students: rows,
         totals: { present, absent, late, classRate: marked > 0 ? Math.round(((present + late) / marked) * 100) : 0, daysTaken: daySummary.filter((d) => d.taken).length },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /attendance/stats?date=YYYY-MM-DD
+ *
+ * { success, data: { date, isSchoolDay, classes: { total, marked, notMarked },
+ *                    students: { marked, present, late, absent }, rate } }
+ *
+ * One day across every class this admin can see. A class counts when a teacher could take its register
+ * that day: it is in scope, has a teacher assigned (one of the in-scope teachers GET /attendance/teachers
+ * lists) and has an active student. It is marked once any active student has an attendance row on the
+ * date. Students are counted from those rows, active students only, as the broadsheet lists nobody else.
+ * `rate` counts late as attended, like the broadsheet's class rate, and is null until something is marked.
+ *
+ * `date` is optional and read in UTC like every date here; it defaults to today in UTC. There is no
+ * holiday calendar, so isSchoolDay only says Monday to Friday: a weekday holiday just shows as unmarked.
+ */
+exports.stats = async (req, res, next) => {
+  try {
+    // Attendance has no school of its own, so the class query below is what keeps this to one school;
+    // without a schoolId Prisma would drop that condition and count every school's classes.
+    if (!req.schoolId) return bad(res, "School ID is required");
+
+    const requested = req.query?.date;
+    const date = requested === undefined || requested === "" ? parseIsoDate(toIso(new Date())) : parseIsoDate(requested);
+    if (!date) return bad(res, "date must be a date like 2026-11-09");
+
+    const classes = await prisma.class.findMany({
+      where: campusScope.withScope(
+        {
+          schoolId: req.schoolId,
+          assignments: { some: { staff: campusScope.withScope({ schoolId: req.schoolId }, campusScope.staffWhere(req)) } },
+          students: { some: { status: "active" } },
+        },
+        campusScope.classWhere(req)
+      ),
+      select: { id: true },
+    });
+    const classIds = classes.map((c) => c.id);
+
+    // This depends on the classes above, so it cannot run beside them; with none there is nothing to count.
+    const rows =
+      classIds.length === 0
+        ? []
+        : await prisma.attendance.groupBy({
+            by: ["classId", "status"],
+            where: { date, classId: { in: classIds }, student: { status: "active" } },
+            _count: { _all: true },
+          });
+
+    // A class with any row is marked; a student is counted only as present, late or absent.
+    const markedClasses = new Set();
+    const perStatus = new Map();
+    for (const row of rows) {
+      markedClasses.add(row.classId);
+      perStatus.set(row.status, (perStatus.get(row.status) ?? 0) + row._count._all);
+    }
+    const present = perStatus.get("present") ?? 0;
+    const late = perStatus.get("late") ?? 0;
+    const absent = perStatus.get("absent") ?? 0;
+    const marked = present + late + absent;
+    const weekday = date.getUTCDay(); // 0 = Sunday
+
+    res.json({
+      success: true,
+      data: {
+        date: toIso(date),
+        isSchoolDay: weekday >= 1 && weekday <= 5,
+        classes: { total: classIds.length, marked: markedClasses.size, notMarked: classIds.length - markedClasses.size },
+        students: { marked, present, late, absent },
+        rate: marked > 0 ? Math.round(((present + late) / marked) * 100) : null,
       },
     });
   } catch (error) {

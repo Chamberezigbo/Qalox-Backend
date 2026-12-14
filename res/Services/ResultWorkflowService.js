@@ -963,6 +963,66 @@ async function classesWithoutClassTeacher({ schoolId, classScope = {} }) {
   return out;
 }
 
+/**
+ * The numbers above the admin's Generate Result page. Counts only: no row is loaded, so
+ * nothing here is capped the way listCompilations' 100 rows are.
+ *
+ *  - submitted / returned: every class (or group) result in that state, across all terms,
+ *    because one sent in an earlier term still needs a decision. `submitted` is what the
+ *    "Waiting for approval" list holds.
+ *  - approvedThisTerm: approved in the active term only (an all-time total only ever grows).
+ *    Null when no term is active.
+ *  - classesWithoutGradingScheme: classes that could produce results (a subject, and an
+ *    active student in the active session) but have no grading scheme, so their results
+ *    cannot be compiled or approved. Null when no session is active.
+ *
+ * `classScope` is a campus-restricted admin's reach (campusScope.classWhere); it is applied
+ * to the compilations exactly as listCompilations applies it.
+ */
+async function resultCounts({ schoolId, classScope = {} }) {
+  const scoped = Object.keys(classScope).length > 0;
+  const [reachable, activeTerm, activeSession] = await Promise.all([
+    // A compilation has no relation to Class, so a restricted admin's classes are found first.
+    // An admin with no restriction pays no extra query.
+    scoped ? prisma.class.findMany({ where: { schoolId, ...classScope }, select: { id: true } }) : null,
+    prisma.academicTerm.findFirst({ where: { schoolId, isActive: true }, select: { id: true, name: true } }),
+    prisma.academicSession.findFirst({ where: { schoolId, isActive: true }, select: { id: true } }),
+  ]);
+  // No reachable class leaves `in: []`, which matches nothing: it must not read as "no filter".
+  const where = { schoolId, ...(reachable && { classId: { in: reachable.map((c) => c.id) } }) };
+
+  const [byStatus, approvedThisTerm, classesWithoutGradingScheme] = await Promise.all([
+    prisma.classCompilation.groupBy({
+      by: ["status"],
+      where: { ...where, status: { in: [rules.COMPILATION.SUBMITTED, rules.COMPILATION.RETURNED] } },
+      _count: { _all: true },
+    }),
+    activeTerm
+      ? prisma.classCompilation.count({ where: { ...where, status: rules.COMPILATION.APPROVED, termId: activeTerm.id } })
+      : null,
+    activeSession
+      ? prisma.class.count({
+          where: {
+            schoolId,
+            ...classScope,
+            GradingSchemeClass: { none: {} },
+            ClassSubject: { some: {} },
+            students: { some: { academicSessionId: activeSession.id, status: "active" } },
+          },
+        })
+      : null,
+  ]);
+
+  const countOf = (status) => byStatus.find((row) => row.status === status)?._count._all ?? 0;
+  return {
+    submitted: countOf(rules.COMPILATION.SUBMITTED),
+    returned: countOf(rules.COMPILATION.RETURNED),
+    approvedThisTerm,
+    classesWithoutGradingScheme,
+    term: activeTerm ? { id: activeTerm.id, name: activeTerm.name } : null,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Remarks
 // ---------------------------------------------------------------------------
@@ -1231,5 +1291,6 @@ module.exports = {
   returnCompilation,
   reopenAfterUnpublish,
   classesWithoutClassTeacher,
+  resultCounts,
   parseScope,
 };

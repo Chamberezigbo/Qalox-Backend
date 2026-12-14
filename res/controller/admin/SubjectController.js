@@ -93,6 +93,65 @@ exports.getAllSubjects = async (req, res, next) => {
   }
 };
 
+// A class + subject pair as one comparable value, for telling which pairs are in a list and which are not.
+const pairKey = ({ classId, subjectId }) => `${classId}:${subjectId}`;
+
+/**
+ * GET /api/admin/subjects/stats
+ *
+ * { success, data: { classesWithoutSubjects, unassignedSubjects, classSubjectsWithoutTeacher } }
+ *
+ * The gaps in the school's curriculum set-up, for the counters above the subject list:
+ *   classesWithoutSubjects       classes with no subject linked, so no CAs or exams exist for them
+ *   unassignedSubjects           subjects linked to no class at all
+ *   classSubjectsWithoutTeacher  class + subject pairs that no teacher is assigned to
+ *
+ * Counts only what the admin's own campuses hold (a head admin's scope is the whole school). The
+ * scope is req.campusIds, set by attachSchoolId from the database; the query string is never read,
+ * so no campus named in it can widen the numbers.
+ */
+exports.getSubjectStats = async (req, res, next) => {
+  try {
+    const schoolId = Number(req.schoolId);
+    if (!schoolId) return res.status(400).json({ success: false, message: "School ID is required" });
+
+    // The classes this admin can reach, as a Class `where`.
+    const classesInScope = campusScope.withScope({ schoolId }, campusScope.classWhere(req));
+
+    // Counts and lean lists only: no class, subject or teacher row is loaded.
+    const [classesWithoutSubjects, unassignedSubjects, classSubjects, assignments] = await Promise.all([
+      // `ClassSubject` (capital C) is what the relation is called on the Class model.
+      prisma.class.count({
+        where: campusScope.withScope({ schoolId, ClassSubject: { none: {} } }, campusScope.classWhere(req)),
+      }),
+      prisma.subject.count({
+        where: campusScope.withScope({ schoolId, classSubjects: { none: {} } }, campusScope.subjectWhere(req)),
+      }),
+      prisma.classSubject.findMany({
+        where: { class: classesInScope },
+        select: { classId: true, subjectId: true },
+      }),
+      // An assignment with no class or no subject says nothing about a class + subject pair, so it
+      // is left out. (TeacherAssignment has no schoolId: it belongs to a school through its class.)
+      prisma.teacherAssignment.findMany({
+        where: { classId: { not: null }, subjectId: { not: null }, class: classesInScope },
+        select: { classId: true, subjectId: true },
+      }),
+    ]);
+
+    // Prisma cannot ask "pairs with no matching row in another table", so it is answered here.
+    const taught = new Set(assignments.map(pairKey));
+    const classSubjectsWithoutTeacher = classSubjects.filter((pair) => !taught.has(pairKey(pair))).length;
+
+    res.status(200).json({
+      success: true,
+      data: { classesWithoutSubjects, unassignedSubjects, classSubjectsWithoutTeacher },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ✅ Edit Subject
 exports.editSubject = async (req, res, next) => {
        try {

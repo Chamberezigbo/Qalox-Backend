@@ -3,6 +3,7 @@ const { generateUniqueIdentifier } = require("../../Models/generateUniqueIdentif
 const { createNotification } = require("../../util/notify");
 const { normalizeDuty } = require("../../util/staffDuty");
 const campusScope = require("../../util/campusScope");
+const { buildStaffListWhere } = require("../../util/staffListFilter");
 
 /**
  * Register a new staff
@@ -465,14 +466,7 @@ exports.assignTeacher = async (req, res, next) => {
 // GET /staff?name=John&campusId=1&duty=Teacher&classId=2&subjectId=3&page=1&pageSize=7
 exports.getAllStaff = async (req, res, next) => {
   try {
-    const schoolId = req.schoolId; // ✅ injected by middleware (auth)
-
     let {
-      name,
-      campusId,
-      duty,
-      classId,
-      subjectId,
       page = 1,
       pageSize = 7,
     } = req.query;
@@ -480,45 +474,10 @@ exports.getAllStaff = async (req, res, next) => {
     page = parseInt(page);
     pageSize = parseInt(pageSize);
 
-    const filters = {
-      schoolId, // ✅ ensures only staff of this school
-      AND: [campusScope.staffWhere(req)], // a restricted admin sees their campuses' staff and school-wide staff
-    };
-
-    if (name) {
-      filters.AND.push({
-        name: { contains: name, },
-      });
-    }
-
-    if (campusId) {
-      campusScope.assertCampusAllowed(req, campusId);
-      filters.AND.push({ campusId: Number(campusId) });
-    }
-
-    if (duty) {
-      filters.AND.push({ duty: { equals: duty } });
-    }
-
-    if (classId) {
-      filters.AND.push({
-        assignments: {
-          some: {
-            classId: Number(classId),
-          },
-        },
-      });
-    }
-
-    if (subjectId) {
-      filters.AND.push({
-        assignments: {
-          some: {
-            subjectId: Number(subjectId),
-          },
-        },
-      });
-    }
+    // Which staff the filters mean (school, campus scope, name, campus, duty, class and
+    // subject) is decided in util/staffListFilter, shared with the stats and the export
+    // so the three can never disagree about it.
+    const filters = buildStaffListWhere(req, req.query);
 
     const total = await prisma.staff.count({
       where: filters,

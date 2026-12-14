@@ -12,6 +12,7 @@ const { syncStudentFeeInvoices } = require("../../util/studentFeeSync");
 const { buildStudentUpdate } = require("../../util/studentUpdate");
 const { groupChangeBlockedReason } = require("../../util/resultScope");
 const campusScope = require("../../util/campusScope");
+const { buildStudentListWhere } = require("../../util/studentListFilter");
 const { recordEnrollment, syncEnrollments } = require("../../util/studentEnrollment");
 const logger = require("../../config/logger");
 const {
@@ -23,7 +24,7 @@ const {
 
 exports.getStudentDetails = async (req, res, next) => {
   try {
-    const { page = 1, campusId, name, gender, classId, classGroupId } = req.query;
+    const { page = 1 } = req.query;
     const take = 9;
     const skip = (page - 1) * take;
 
@@ -31,30 +32,10 @@ exports.getStudentDetails = async (req, res, next) => {
       return res.status(400).json({ message: "School ID is required" });
     }
 
-    // Withdrawn students are hidden unless asked for: they are still on record,
-    // but are not part of any class's day-to-day list.
-    const filter = {
-      schoolId: req.schoolId,
-      status: ["withdrawn", "graduated"].includes(req.query.status) ? req.query.status : "active",
-    };
-
-    // A campus the client names must be one the admin may work in; the scope itself
-    // (below) is added whether or not one is named, so omitting it shows no more.
-    const namedCampus = campusScope.resolveCampusParam(req, campusId);
-    if (namedCampus !== undefined) filter.campusId = namedCampus;
-    // Matches either name field — a search for "Daniel" should surface a
-    // student named Daniel just as much as one whose surname is Daniel.
-    if (name) {
-      filter.OR = [
-        { name: { contains: name } },
-        { surname: { contains: name } },
-      ];
-    }
-    if (gender) filter.gender = gender;
-    if (classId) filter.classId = parseInt(classId);
-    if (classGroupId) filter.classGroupId = parseInt(classGroupId);
-
-    const scoped = campusScope.withScope(filter, campusScope.studentWhere(req));
+    // Which students the filters mean (status, campus, name, gender, class, group, and the
+    // admin's campus scope) is decided in util/studentListFilter, shared with the stats
+    // and the export so the three can never disagree about it.
+    const scoped = buildStudentListWhere(req, req.query);
 
     const students = await prisma.student.findMany({
       where: scoped,

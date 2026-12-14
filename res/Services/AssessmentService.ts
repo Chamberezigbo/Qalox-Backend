@@ -1601,6 +1601,84 @@ export class AssessmentService {
         return scheme;
     }
 
+    /**
+     * The school's remark scheme with its rules (highest range first, the order the report
+     * card tries them), or null when it has none. Unlike getRemarkScheme, having no scheme
+     * is an ordinary answer here, not an error.
+     */
+    async findRemarkScheme(schoolId: number) {
+        return prisma.remarkScheme.findUnique({
+            where: { schoolId },
+            include: { rules: { orderBy: { minScore: "desc" } } }
+        });
+    }
+
+    /**
+     * Replaces a scheme's name and all of its rules in one transaction: the old rules go and
+     * the new ones are created, and if any step fails nothing has changed. Returns the scheme
+     * with its rules, or null when it is not this school's.
+     */
+    async updateRemarkScheme(input: {
+        schemeId: number;
+        schoolId: number;
+        name: string;
+        rules: Array<{ minScore: number; maxScore: number; remark: string }>;
+    }) {
+        const { schemeId, schoolId, name, rules } = input;
+
+        return prisma.$transaction(async (tx) => {
+            const scheme = await tx.remarkScheme.findFirst({
+                where: { id: schemeId, schoolId },
+                select: { id: true }
+            });
+            if (!scheme) return null;
+
+            // Each statement below is tied to the school again, so none of them could reach
+            // another school's rows even if the lookup above were ever changed.
+            await tx.remarkRule.deleteMany({ where: { schemeId, scheme: { schoolId } } });
+            await tx.remarkRule.createMany({
+                data: rules.map(r => ({
+                    schemeId,
+                    minScore: r.minScore,
+                    maxScore: r.maxScore,
+                    // The route's validator trims its own copy and passes the original on, so
+                    // the text is trimmed here, where it is saved.
+                    remark: r.remark.trim()
+                }))
+            });
+
+            return tx.remarkScheme.update({
+                where: { id: schemeId, schoolId },
+                data: { name: name.trim() },
+                include: { rules: { orderBy: { minScore: "desc" } } }
+            });
+        });
+    }
+
+    /**
+     * Deletes a scheme and all of its rules in one transaction. The rules have no cascade, so
+     * they go first or the database refuses to delete the scheme. Remarks a teacher wrote by
+     * hand live in StudentTermRemark and are not touched; report cards simply show no
+     * automatic remark until a new scheme is made. Returns null when the scheme is not
+     * this school's.
+     */
+    async deleteRemarkScheme(input: { schemeId: number; schoolId: number }) {
+        const { schemeId, schoolId } = input;
+
+        return prisma.$transaction(async (tx) => {
+            const scheme = await tx.remarkScheme.findFirst({
+                where: { id: schemeId, schoolId },
+                select: { id: true }
+            });
+            if (!scheme) return null;
+
+            await tx.remarkRule.deleteMany({ where: { schemeId, scheme: { schoolId } } });
+            await tx.remarkScheme.delete({ where: { id: schemeId, schoolId } });
+
+            return { deleted: true, schemeId };
+        });
+    }
+
     async getStudentCompleteResult(input: {
         studentId: number;
         schoolId: number;

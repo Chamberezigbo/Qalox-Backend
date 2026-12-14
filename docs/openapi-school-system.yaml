@@ -73,6 +73,10 @@ tags:
     description: Result publication, submission management, approval
   - name: Admin - Academic Setup
     description: Academic terms, sessions, calendar management
+  - name: Admin - Attendance
+    description: The admin's read-only view of the registers teachers mark
+  - name: Admin - Scheme of Work
+    description: Scheme-of-work uploads per class and subject, term by term
   - name: Teacher - Authentication
     description: Teacher login and profile
   - name: Teacher - Dashboard
@@ -177,6 +181,43 @@ components:
           example: [fees.manage]
         isSuspended: { type: boolean, example: false }
         createdAt: { type: string, format: date-time }
+
+    # ==================== Roster Export Schemas ====================
+    RosterExportResponse:
+      type: object
+      description: |
+        A student or staff list as a spreadsheet: a header row and one array per record.
+        At most 20000 rows are returned. When more matched, `rows` holds the first 20000,
+        `truncated` is true and `total` still says how many matched, so a file is never cut
+        short silently.
+      properties:
+        success: { type: boolean, example: true }
+        data:
+          type: object
+          properties:
+            columns:
+              type: array
+              description: The header row
+              items: { type: string }
+              example: ["Reg. No.", "Surname", "First name", "Other names", "Gender", "Date of birth"]
+            rows:
+              type: array
+              description: One array per record, with one value per column in the order of `columns`
+              items:
+                type: array
+                items:
+                  type: string
+                  nullable: true
+                  description: The value as text, or null when it was never recorded
+              example: [["DSCS-0001-STD", "Okafor", "Ada", "Chioma", "Female", "2012-03-04"]]
+            total:
+              type: integer
+              description: How many records matched the filters, which is more than rows.length when truncated
+              example: 245
+            truncated:
+              type: boolean
+              description: True when more than 20000 records matched and only the first 20000 are in `rows`
+              example: false
 
     # ==================== Analytics Schemas ====================
     CampusAnalytics:
@@ -1200,6 +1241,91 @@ components:
               remark:
                 type: string
                 example: "Needs Improvement"
+
+    UpdateRemarkSchemeRequest:
+      type: object
+      description: >-
+        The scheme's new name and its complete list of rules. They replace what is saved,
+        so any rule left out is deleted.
+      required:
+        - name
+        - rules
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Trimmed before it is checked and saved
+          example: "Standard Remarks"
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            required:
+              - minScore
+              - maxScore
+              - remark
+            additionalProperties: false
+            properties:
+              minScore:
+                type: integer
+                minimum: 0
+                maximum: 100
+                example: 0
+              maxScore:
+                type: integer
+                minimum: 0
+                maximum: 100
+                description: Not less than minScore
+                example: 49
+              remark:
+                type: string
+                minLength: 1
+                maxLength: 500
+                description: >-
+                  Trimmed before it is checked and saved. The text "{studentName}" is
+                  replaced by the student's name on the report card.
+                example: "{studentName} needs to work harder"
+
+    RemarkScheme:
+      type: object
+      description: A school's remark scheme with its rules, highest range first
+      properties:
+        id:
+          type: integer
+          example: 3
+        schoolId:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: "Standard Remarks"
+        createdAt:
+          type: string
+          example: "2026-01-15"
+        rules:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+                example: 11
+              schemeId:
+                type: integer
+                example: 3
+              minScore:
+                type: integer
+                example: 50
+              maxScore:
+                type: integer
+                example: 100
+              remark:
+                type: string
+                example: "{studentName} is doing well"
 
     # ==================== Result Schemas ====================
     PublishResultsRequest:
@@ -2357,6 +2483,119 @@ paths:
                         type: integer
                         example: 28
 
+  /admin/students/stats:
+    get:
+      summary: Student totals
+      description: |
+        The numbers shown above the student list. `total`, `male` and `female` count current
+        (active) students; `withdrawn` and `graduated` count students with that status.
+
+        These are totals for the whole school, or for the campus named, and do not change with
+        the list's search, class, group, gender or status filters. A campus-restricted sub-admin
+        only counts their own campuses. Requires PERMISSIONS.STUDENTS_MANAGE for sub-admins;
+        head admins always pass.
+      tags:
+        - Admin - Students
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: campusId
+          in: query
+          schema:
+            type: integer
+          description: Count only this campus. A restricted sub-admin may name only their own (403 otherwise).
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer, example: 245, description: Current (active) students }
+                      male: { type: integer, example: 120, description: Current students whose gender is Male }
+                      female: { type: integer, example: 118, description: Current students whose gender is Female }
+                      withdrawn: { type: integer, example: 6 }
+                      graduated: { type: integer, example: 31 }
+        '403':
+          description: campusId is a campus the sub-admin may not work in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /admin/students/export:
+    get:
+      summary: Export students
+      description: |
+        Every student the list's filters match, as columns and rows for a spreadsheet, with no
+        paging. It takes the same filters as `GET /admin/students` and means exactly the same
+        students: current ones, or withdrawn or graduated ones with `status`. A campus-restricted
+        sub-admin only exports their own campuses.
+
+        Sorted by surname, then first name. At most 20000 rows come back: when more match, `rows`
+        holds the first 20000, `truncated` is true and `total` still says how many matched. A
+        value that was never recorded is `null`, and dates of birth are `yyyy-mm-dd`.
+
+        Columns: Reg. No., Surname, First name, Other names, Gender, Date of birth, Class, Group,
+        Campus, Status, Parent/Guardian, Parent phone, Parent email. Nothing else is sent: no ids,
+        photo links or other private fields. Requires PERMISSIONS.STUDENTS_MANAGE for sub-admins;
+        head admins always pass.
+      tags:
+        - Admin - Students
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: campusId
+          in: query
+          schema:
+            type: integer
+          description: Only this campus. A restricted sub-admin may name only their own (403 otherwise).
+        - name: name
+          in: query
+          schema:
+            type: string
+          description: Matches the first name or the surname
+        - name: gender
+          in: query
+          schema:
+            type: string
+            enum: [Male, Female, Other]
+          description: Filter by gender
+        - name: classId
+          in: query
+          schema:
+            type: integer
+          description: Filter by class
+        - name: classGroupId
+          in: query
+          schema:
+            type: integer
+          description: Filter by class group
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [withdrawn, graduated]
+          description: Export withdrawn or graduated students. Omit for current students.
+      responses:
+        '200':
+          description: Students exported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RosterExportResponse'
+        '403':
+          description: campusId is a campus the sub-admin may not work in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /admin/student/create:
     post:
       summary: Create a new student
@@ -2604,6 +2843,171 @@ paths:
                     items:
                       $ref: '#/components/schemas/StaffResponse'
 
+  /admin/staff/stats:
+    get:
+      summary: Staff totals
+      description: |
+        The numbers shown above the staff list. `teachers` are staff whose duty is Teacher, by
+        the same test the teacher portal's login uses (a stray capital or space still counts),
+        `nonTeaching` is everyone else, and `unassignedTeachers` are teachers with no complete
+        class-and-subject assignment in the Staff module: recording scores needs an assignment
+        naming both, so a row holding only one of them leaves its teacher counted here.
+
+        These are totals for the whole school, or for the campus named, and do not change with
+        the list's name, duty, class or subject filters. A campus-restricted sub-admin only counts
+        their own campuses. Requires PERMISSIONS.STAFF_MANAGE for sub-admins; head admins always
+        pass.
+      tags:
+        - Admin - Staff
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: campusId
+          in: query
+          schema:
+            type: integer
+          description: Count only this campus. A restricted sub-admin may name only their own (403 otherwise).
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer, example: 48, description: All staff }
+                      teachers: { type: integer, example: 30 }
+                      nonTeaching: { type: integer, example: 18, description: total minus teachers }
+                      unassignedTeachers: { type: integer, example: 3, description: Teachers with no complete class-and-subject assignment }
+        '403':
+          description: campusId is a campus the sub-admin may not work in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /admin/staff/export:
+    get:
+      summary: Export staff
+      description: |
+        Every staff member the list's filters match, as columns and rows for a spreadsheet, with
+        no paging. It takes the same filters as `GET /admin/staff` and means exactly the same
+        staff. A campus-restricted sub-admin only exports their own campuses.
+
+        Sorted by name. At most 20000 rows come back: when more match, `rows` holds the first
+        20000, `truncated` is true and `total` still says how many matched. A value that was
+        never recorded is `null`.
+
+        Columns: Staff ID, Name, Gender, Duty, Email, Phone, Campus, Classes, Subjects. A staff
+        member has one combined name, so there is a single Name column and no surname or first
+        name, and no Status column. Classes and Subjects are what the staff member is assigned to
+        teach, each listed once and joined with "; ". Nothing else is sent: no ids, salary, next
+        of kin, address or other private fields. Requires PERMISSIONS.STAFF_MANAGE for sub-admins;
+        head admins always pass.
+      tags:
+        - Admin - Staff
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: campusId
+          in: query
+          schema:
+            type: integer
+          description: Only this campus. A restricted sub-admin may name only their own (403 otherwise).
+        - name: duty
+          in: query
+          schema:
+            type: string
+          description: Filter by duty, e.g. Teacher
+        - name: name
+          in: query
+          schema:
+            type: string
+          description: Part of the staff member's name
+        - name: classId
+          in: query
+          schema:
+            type: integer
+          description: Staff assigned to this class
+        - name: subjectId
+          in: query
+          schema:
+            type: integer
+          description: Staff assigned to this subject
+      responses:
+        '200':
+          description: Staff exported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RosterExportResponse'
+        '403':
+          description: campusId is a campus the sub-admin may not work in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /admin/attendance/stats:
+    get:
+      summary: One day's attendance totals
+      description: |
+        One day across every class the admin can see, for the counters above the attendance
+        overview. A class counts when a teacher could take its register that day: it is in
+        scope, has a teacher assigned and has an active student. It is `marked` once any
+        active student has an attendance row on the date. Students are counted from those
+        rows, active students only. `rate` counts late as attended, like the broadsheet's
+        class rate, and is null until something is marked. A campus-restricted sub-admin only
+        counts their own campuses. Requires PERMISSIONS.STAFF_MANAGE for sub-admins; head
+        admins always pass.
+      tags:
+        - Admin - Attendance
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: date
+          in: query
+          schema:
+            type: string
+            format: date
+          description: The day to count, yyyy-mm-dd. Defaults to today.
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      date: { type: string, example: "2026-12-12" }
+                      isSchoolDay: { type: boolean, example: true }
+                      classes:
+                        type: object
+                        properties:
+                          total: { type: integer, example: 12 }
+                          marked: { type: integer, example: 9 }
+                          notMarked: { type: integer, example: 3 }
+                      students:
+                        type: object
+                        properties:
+                          marked: { type: integer, example: 310 }
+                          present: { type: integer, example: 287 }
+                          late: { type: integer, example: 11 }
+                          absent: { type: integer, example: 12 }
+                      rate:
+                        type: number
+                        nullable: true
+                        example: 96.1
+                        description: Percent attended (late counts); null until something is marked
+
   /admin/staff/{staffId}:
     get:
       summary: Get staff details
@@ -2763,6 +3167,37 @@ paths:
                     example: "Teacher reassigned successfully"
 
   # ==================== ADMIN CLASSES ====================
+  /admin/classes/stats:
+    get:
+      summary: Class totals
+      description: |
+        The numbers shown above the Classes page: the classes and class groups the admin
+        manages, and how many of them still have no class teacher. `withoutClassTeacher`
+        comes from the same count behind the "no class teacher" banner on Generate Result,
+        so the two screens cannot disagree: one entry for each class, or class group, with
+        nobody to receive and compile its subject teachers' sheets. A campus-restricted
+        sub-admin only counts their own campuses; the query string is never read. Requires
+        PERMISSIONS.CLASSES_MANAGE for sub-admins; head admins always pass.
+      tags:
+        - Admin - Classes
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer, example: 14, description: Classes in the admin's scope }
+                      groups: { type: integer, example: 5, description: Class groups, counted through their class }
+                      withoutClassTeacher: { type: integer, example: 4, description: Classes or groups with no class teacher }
+
   /admin/classes/create:
     post:
       summary: Create a new class
@@ -3062,6 +3497,76 @@ paths:
                     $ref: '#/components/schemas/CampusResponse'
 
   # ==================== ADMIN SUBJECTS ====================
+  /admin/subjects/stats:
+    get:
+      summary: Curriculum gap totals
+      description: |
+        The gaps in the school's curriculum set-up, for the counters above the subject list:
+        `classesWithoutSubjects` are classes with no subject linked (no CAs or exams can exist
+        for them), `unassignedSubjects` are subjects linked to no class at all, and
+        `classSubjectsWithoutTeacher` are class + subject pairs no teacher is assigned to, so
+        nobody can record scores for them. A campus-restricted sub-admin only counts their own
+        campuses; the query string is never read. Requires PERMISSIONS.SUBJECTS_MANAGE for
+        sub-admins; head admins always pass.
+      tags:
+        - Admin - Subjects
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      classesWithoutSubjects: { type: integer, example: 2 }
+                      unassignedSubjects: { type: integer, example: 3 }
+                      classSubjectsWithoutTeacher: { type: integer, example: 7 }
+
+  /admin/scheme-of-work/stats:
+    get:
+      summary: Scheme-of-work coverage totals
+      description: |
+        How far this term's scheme-of-work upload has got. A slot is one class + subject the
+        school teaches; it is `covered` when an active scheme of work exists for that pair in
+        the active term, and `missing` when none does — teachers cannot generate lesson notes,
+        exam questions or tests for a missing slot. `covered` + `missing` always equals
+        `totalSlots`, and `term` is null (with every count 0) when no term is active. A
+        campus-restricted sub-admin only counts their own campuses; the query string is never
+        read. Requires PERMISSIONS.SCHEME_OF_WORK_MANAGE or PERMISSIONS.CLASSES_MANAGE for
+        sub-admins; head admins always pass.
+      tags:
+        - Admin - Scheme of Work
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      term:
+                        type: object
+                        nullable: true
+                        description: The active term, or null when none is
+                        properties:
+                          id: { type: integer, example: 3 }
+                          name: { type: string, example: "First Term" }
+                      totalSlots: { type: integer, example: 42 }
+                      covered: { type: integer, example: 30 }
+                      missing: { type: integer, example: 12 }
+
   /admin/subject/create:
     post:
       summary: Create subject
@@ -3718,26 +4223,190 @@ paths:
                     type: string
                     example: "Remark rules added successfully"
 
+  /admin/remark-scheme/{schemeId}:
+    put:
+      summary: Update remark scheme
+      description: >-
+        Replace the scheme's name and all of its rules in one step: either everything is saved
+        or nothing changes. Head admin only. The scheme must belong to the signed-in admin's
+        school.
+      tags:
+        - Admin - Grading
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: schemeId
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          description: Remark scheme ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRemarkSchemeRequest'
+      responses:
+        '200':
+          description: Remark scheme updated successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: "Remark scheme updated successfully"
+                  data:
+                    $ref: '#/components/schemas/RemarkScheme'
+        '400':
+          description: >-
+            The scheme id is not a positive whole number, or the body fails validation
+            (the message lists every problem)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No remark scheme with this id in the signed-in admin's school
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFoundResponse'
+    delete:
+      summary: Delete remark scheme
+      description: >-
+        Delete the scheme and all of its rules in one step. Remarks teachers wrote by hand are
+        kept. Until a new scheme is made, report cards show no automatic remark. Head admin
+        only. The scheme must belong to the signed-in admin's school.
+      tags:
+        - Admin - Grading
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: schemeId
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          description: Remark scheme ID
+      responses:
+        '200':
+          description: Remark scheme deleted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: "Remark scheme deleted successfully"
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: boolean
+                        example: true
+                      schemeId:
+                        type: integer
+                        example: 3
+        '400':
+          description: The scheme id is not a positive whole number
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No remark scheme with this id in the signed-in admin's school
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFoundResponse'
+
   /admin/remark-scheme:
     get:
       summary: Get remark scheme
-      description: Get the school's remark scheme
+      description: >-
+        Get the school's remark scheme with its rules, highest range first. A school that has
+        not made a scheme yet gets 200 with data: null, not an error.
       tags:
         - Admin - Grading
       security:
         - bearerAuth: []
       responses:
         '200':
-          description: Remark scheme retrieved successfully
+          description: The remark scheme, or data null when the school has none
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  scheme:
-                    type: object
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    nullable: true
+                    allOf:
+                      - $ref: '#/components/schemas/RemarkScheme'
 
   # ==================== ADMIN RESULTS ====================
+  /admin/results/stats:
+    get:
+      summary: Result pipeline totals
+      description: |
+        The numbers shown above the Generate Result page: class results waiting for approval
+        (`submitted`), ones sent back to their class teacher (`returned`), how many were
+        approved in the active term (`approvedThisTerm`), and how many classes cannot produce
+        results for want of a grading scheme (`classesWithoutGradingScheme`).
+        `approvedThisTerm` and `term` are null when no term is active. A campus-restricted
+        sub-admin only counts their own campuses; the query string is never read. Requires
+        PERMISSIONS.RESULTS_MANAGE for sub-admins (the key behind the queues these numbers
+        count); head admins always pass.
+      tags:
+        - Admin - Results
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Totals retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      submitted: { type: integer, example: 4, description: Waiting for the admin's approval }
+                      returned: { type: integer, example: 1, description: Sent back to their class teacher }
+                      approvedThisTerm:
+                        type: integer
+                        nullable: true
+                        example: 9
+                        description: Approved in the active term; null when no term is active
+                      classesWithoutGradingScheme:
+                        type: integer
+                        nullable: true
+                        example: 2
+                        description: Classes no grading scheme applies to
+                      term:
+                        type: object
+                        nullable: true
+                        description: The active term, or null when none is
+                        properties:
+                          id: { type: integer, example: 3 }
+                          name: { type: string, example: "First Term" }
+
   /admin/results/publish:
     post:
       summary: Publish results

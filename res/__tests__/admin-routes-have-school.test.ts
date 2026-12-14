@@ -35,7 +35,7 @@ describe("admin routes", () => {
     // Routes that legitimately need no school: they use only the admin's own id.
     const exempt = new Set([
       "GET /my-school", "GET /setup-status", "GET /permissions", "POST /create", "POST /login",
-      "POST /forgot-password", "POST /reset-password", "GET /",
+      "POST /forgot-password", "POST /reset-password", "PATCH /change-password", "GET /",
       "GET /notifications", "PATCH /notifications/:id/read", "PATCH /notifications/read-all", "GET /billing/plans",
     ]);
     const missing = routes
@@ -44,6 +44,14 @@ describe("admin routes", () => {
       .filter((r) => !r.handlers.includes(auth.attachSchoolId))
       .map((r) => r.label);
     expect(missing).toEqual([]);
+  });
+
+  it("let any school-level admin, sub-admins included, change their own password", () => {
+    const route = routes.find((r) => r.label === "PATCH /change-password");
+    expect(route).toBeDefined();
+    // authenticateSchoolLevelAdmin admits sub-admins; authenticateSuperAdmin would not.
+    expect(route!.handlers).toContain(auth.authenticateSchoolLevelAdmin);
+    expect(route!.handlers).not.toContain(auth.authenticateSuperAdmin);
   });
 
   it("never leave an admin-changing route open to anyone", () => {
