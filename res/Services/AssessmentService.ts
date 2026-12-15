@@ -583,6 +583,7 @@ export class AssessmentService {
                 subjectTotal: number;
                 grade: string | null;
                 remark: string | null;
+                hasScores: boolean;
             }> = {};
 
             for (const subject of scoredSubjects) {
@@ -596,6 +597,12 @@ export class AssessmentService {
                     return acc + Number(result?.score ?? 0);
                 }, 0);
 
+                // A recorded zero counts; a student with no result row at all in the
+                // subject does not offer it, which totals alone cannot distinguish.
+                const hasScores =
+                    subject.continuousAssessments.some((ca) => ca.caResults.some((r) => r.studentId === student.id && r.score != null)) ||
+                    subject.exams.some((exam) => exam.examResults.some((r) => r.studentId === student.id && r.score != null));
+
                 const subjectTotal = caTotal + examTotal;
                 const matched = rules.find((r) => subjectTotal >= r.minScore && subjectTotal <= r.maxScore);
 
@@ -606,7 +613,8 @@ export class AssessmentService {
                     examTotal,
                     subjectTotal,
                     grade: matched?.grade ?? null,
-                    remark: matched?.remark ?? null
+                    remark: matched?.remark ?? null,
+                    hasScores
                 };
             }
 
@@ -840,9 +848,13 @@ export class AssessmentService {
             }
             if (!publication) throw new Error("Could not record the publication");
 
-            // Save each student's row as a frozen snapshot
+            // Save each student's row as a frozen snapshot. A student with no
+            // recorded score in this subject gets no row: a frozen 0 would put
+            // the subject on their card as an F and drag their session average.
             await tx.publishedResultRow.createMany({
-                data: rowsToWrite.map((row) => {
+                data: rowsToWrite
+                    .filter((row) => Object.values(row.scores)[0]?.hasScores)
+                    .map((row) => {
                     const subjectScores = Object.values(row.scores)[0]; // only one subject
 
                     return {
@@ -1895,7 +1907,7 @@ export class AssessmentService {
         const showPosition = gradingScheme?.usePosition === true;
 
         // Fetch results for each subject
-        const subjects = await Promise.all(
+        const allSubjects = await Promise.all(
             classSubjects.map(async (cs) => {
                 const subject = cs.subject;
                 const cas = await prisma.continuousAssessment.findMany({
@@ -1932,6 +1944,12 @@ export class AssessmentService {
 
                 const grade = gradingScheme?.grades.find(g => subjectTotal >= g.minScore && subjectTotal <= g.maxScore);
 
+                // A recorded zero counts; no result row at all in any CA or exam
+                // means the student does not offer the subject.
+                const hasScores =
+                    cas.some((ca) => ca.caResults[0]?.score != null) ||
+                    exams.some((exam) => exam.examResults[0]?.score != null);
+
                 return {
                     id: subject.id,
                     name: subject.name,
@@ -1952,10 +1970,18 @@ export class AssessmentService {
                     examTotal,
                     subjectTotal,
                     grade: grade?.grade ?? "N/A",
-                    remark: grade?.remark ?? ""
+                    remark: grade?.remark ?? "",
+                    hasScores
                 };
             })
         );
+
+        // A subject the student has no recorded score in does not offer them:
+        // it is left off the card and out of the average, instead of printing
+        // as 0 / F and dragging the average and overall grade down.
+        const subjects = allSubjects
+            .filter((s) => s.hasScores)
+            .map(({ hasScores: _hasScores, ...s }) => s);
 
         // Calculate performance summary
         const totalScore = subjects.reduce((sum, s) => sum + s.subjectTotal, 0);

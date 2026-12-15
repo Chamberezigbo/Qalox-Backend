@@ -191,7 +191,7 @@ describe("publishing results for a term", () => {
   const PUBLISH = { classId: 9, subjectId: 5, academicSessionId: SESSION, schoolId: SCHOOL, adminId: 2 };
 
   const broadsheet = {
-    rows: [{ studentId: 11, position: 1, scores: { Maths: { caTotal: 20, examTotal: 50, subjectTotal: 70, grade: "A" } } }],
+    rows: [{ studentId: 11, position: 1, scores: { Maths: { caTotal: 20, examTotal: 50, subjectTotal: 70, grade: "A", hasScores: true } } }],
   };
 
   const setup = () => {
@@ -248,6 +248,22 @@ describe("publishing results for a term", () => {
     expect(db.resultSubmission.deleteMany).toHaveBeenCalledWith({
       where: expect.objectContaining({ termId: TERM_2, status: "PENDING" }),
     });
+  });
+
+  it("snapshots no row for a student with no recorded score in the subject, while a recorded zero still publishes", async () => {
+    const { service, compute } = setup();
+    compute.mockResolvedValue({
+      rows: [
+        { studentId: 11, position: 1, scores: { Maths: { caTotal: 20, examTotal: 50, subjectTotal: 70, grade: "A", hasScores: true } } },
+        { studentId: 12, position: 2, scores: { Maths: { caTotal: 0, examTotal: 0, subjectTotal: 0, grade: "F", hasScores: true } } },
+        { studentId: 13, position: 3, scores: { Maths: { caTotal: 0, examTotal: 0, subjectTotal: 0, grade: "F", hasScores: false } } },
+      ],
+    } as any);
+
+    await service.publishResults({ ...PUBLISH, termId: TERM_2 });
+
+    const written = db.publishedResultRow.createMany.mock.calls[0][0].data;
+    expect(written.map((r: { studentId: number }) => r.studentId)).toEqual([11, 12]);
   });
 
   it("publishes the active term when none is named", async () => {
