@@ -35,9 +35,9 @@ const read = async (buffer: Buffer): Promise<{ text: string; pages: number }> =>
 };
 
 describe("report card PDF", () => {
-  it("shows the class position only when the card has one, and the principal's remark when it has one", async () => {
+  it("never shows class position, and includes the principal's remark when it has one", async () => {
     const on = await read(await buildReportCardsPdf([card({ principalRemark: "Keep it up." })], { loadImages: false }));
-    expect(on.text).toContain("Class Position");
+    expect(on.text).not.toContain("Class Position");
     expect(on.text).toContain("Keep it up.");
 
     const off = await read(await buildReportCardsPdf([card({ performanceSummary: { totalScore: 175, averageScore: 88, classPosition: null, overallGrade: "A" } })], { loadImages: false }));
@@ -106,13 +106,13 @@ describe("broadsheet PDF", () => {
     studentName: `Student ${i + 1}`, scores: { Maths: { subjectTotal: 50 + (i % 40) }, English: { subjectTotal: 60 } }, grandTotal: 100 + i, position: i + 1,
   }));
 
-  it("lists every student, repeats across pages, and shows positions", async () => {
+  it("lists every student, repeats across pages, and omits positions", async () => {
     const { text, pages } = await read(await buildBroadsheetPdf({ title: "Class Broadsheet — SS 1", subtitle: "First Term" }, { subjects: ["Maths", "English"], usePosition: true, rows }));
     expect(pages).toBeGreaterThan(1);
     expect(text).toContain("Class Broadsheet — SS 1");
     expect(text).toContain("Student 1");
     expect(text).toContain("Student 50");
-    expect(text).toContain("Pos.");
+    expect(text).not.toContain("Pos.");
   });
 
   it("leaves out the position column when the school does not rank students", async () => {

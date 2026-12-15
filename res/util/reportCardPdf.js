@@ -233,8 +233,6 @@ function drawCard(doc, card, images) {
   const cells = [
     ["Total Score", summary.totalScore],
     ["Average Score", summary.averageScore],
-    // Only when the school's grading scheme turns positions on.
-    ...(summary.classPosition != null ? [["Class Position", summary.classPosition]] : []),
     ["Overall Grade", summary.overallGrade],
     ["No. of Subjects", subjects.length],
     ["School Resumption Date", formatDate(card.schoolRecommendationDate)],
@@ -328,9 +326,8 @@ function drawBroadsheet(doc, heading, sheet) {
   const subjectCount = sheet.subjects.length;
   const snWidth = 24;
   const totalWidth = 44;
-  const positionWidth = sheet.usePosition ? 44 : 0;
   const nameWidth = 150;
-  const remaining = pageWidth - snWidth - nameWidth - totalWidth - positionWidth;
+  const remaining = pageWidth - snWidth - nameWidth - totalWidth;
   const subjectWidth = Math.max(34, remaining / Math.max(1, subjectCount));
   // Narrow subject columns (a long subject list) take a smaller type so names fit.
   const size = subjectWidth < 72 ? 6.5 : 8;
@@ -340,9 +337,8 @@ function drawBroadsheet(doc, heading, sheet) {
     { width: nameWidth, text: "Student" },
     ...sheet.subjects.map((name) => ({ width: subjectWidth, text: name })),
     { width: totalWidth, text: "Total" },
-    ...(sheet.usePosition ? [{ width: positionWidth, text: "Pos." }] : []),
   ];
-  const aligns = ["center", "left", ...Array(subjectCount + 1 + (sheet.usePosition ? 1 : 0)).fill("center")];
+  const aligns = ["center", "left", ...Array(subjectCount + 1).fill("center")];
   const drawHeader = () => {
     y += row(doc, y, header, { height: 28, fill: HEADER_FILL, bold: true, size, aligns });
   };
@@ -362,7 +358,6 @@ function drawBroadsheet(doc, heading, sheet) {
         { width: nameWidth, text: r.studentName },
         ...sheet.subjects.map((name) => ({ width: subjectWidth, text: r.scores[name]?.subjectTotal ?? "—" })),
         { width: totalWidth, text: r.grandTotal },
-        ...(sheet.usePosition ? [{ width: positionWidth, text: r.position ?? "—" }] : []),
       ],
       { height: 20, size, aligns }
     );
