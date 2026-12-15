@@ -1067,7 +1067,10 @@ async function listRemarks({ schoolId, staffId, classId, classGroupId = UNGROUPE
       classId, schoolId, academicSessionId: sessionId, subjectIds: counted, termId: resolvedTermId,
       classGroupId: classGroupId === UNGROUPED ? null : classGroupId,
     });
-    for (const row of sheet.rows) average.set(row.studentId, Math.round(row.grandTotal / counted.length));
+    const subjectsWithResults = sheet.subjectIds?.length ?? counted.length;
+    if (subjectsWithResults > 0) {
+      for (const row of sheet.rows) average.set(row.studentId, Math.round(row.grandTotal / subjectsWithResults));
+    }
   }
 
   const savedBy = new Map(saved.map((r) => [r.studentId, r]));
@@ -1254,6 +1257,7 @@ async function classReportCards({ schoolId, classId, classGroupId = UNGROUPED, s
     classId, schoolId, academicSessionId: sessionId, subjectIds, termId,
     classGroupId: classGroupId === UNGROUPED ? null : classGroupId,
   });
+  const scoredSubjectIds = sheet.subjectIds ?? subjectIds;
   const classScores = sheet.rows.map((r) => ({ studentId: r.studentId, score: r.grandTotal }));
 
   const cards = [];
@@ -1262,7 +1266,7 @@ async function classReportCards({ schoolId, classId, classGroupId = UNGROUPED, s
     const built = await Promise.all(
       chunk.map((st) =>
         assessment.getStudentCompleteResult({
-          studentId: st.id, schoolId, academicSessionId: sessionId, termId, subjectIds, expectClassId: classId, classScores,
+          studentId: st.id, schoolId, academicSessionId: sessionId, termId, subjectIds: scoredSubjectIds, expectClassId: classId, classScores,
         })
       )
     );

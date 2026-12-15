@@ -11,6 +11,49 @@ const {
     orderTerms
 } = require("../util/reportCardContext");
 
+async function subjectIdsWithRecordedResults({
+    classId,
+    subjectIds,
+    studentIds,
+    academicSessionId,
+    termId
+}: {
+    classId: number;
+    subjectIds: number[];
+    studentIds: number[];
+    academicSessionId: number;
+    termId?: number;
+}) {
+    if (subjectIds.length === 0 || studentIds.length === 0) return new Set<number>();
+
+    const resultWhere = {
+        studentId: { in: studentIds },
+        academicSessionId,
+        ...(termId ? { termId } : {})
+    };
+    const [cas, exams] = await Promise.all([
+        prisma.continuousAssessment.findMany({
+            where: { classId, subjectId: { in: subjectIds } },
+            select: {
+                subjectId: true,
+                caResults: { where: resultWhere, select: { id: true }, take: 1 }
+            }
+        }),
+        prisma.exam.findMany({
+            where: { classId, subjectId: { in: subjectIds } },
+            select: {
+                subjectId: true,
+                examResults: { where: resultWhere, select: { id: true }, take: 1 }
+            }
+        })
+    ]);
+
+    return new Set<number>([
+        ...cas.flatMap((ca) => typeof ca.subjectId === "number" && ca.caResults.length > 0 ? [ca.subjectId] : []),
+        ...exams.flatMap((exam) => typeof exam.subjectId === "number" && exam.examResults.length > 0 ? [exam.subjectId] : [])
+    ]);
+}
+
 export class AssessmentService {
 
     async createCATemplate(data: {
@@ -494,7 +537,8 @@ export class AssessmentService {
 
         const rules = [...schemeClass.scheme.grades].sort((a, b) => b.minScore - a.minScore);
 
-        // 3. Get all subjects with their CAs and Exams
+        // 3. Get all subjects with their CAs and Exams for students in this scope
+        const studentIds = students.map((student) => student.id);
         const subjects = await prisma.subject.findMany({
             where: { id: { in: subjectIds } },
             select: {
@@ -505,7 +549,7 @@ export class AssessmentService {
                     select: {
                         id: true,
                         caResults: {
-                            where: { academicSessionId, ...(termId ? { termId } : {}) },
+                            where: { academicSessionId, studentId: { in: studentIds }, ...(termId ? { termId } : {}) },
                             select: { studentId: true, score: true }
                         }
                     }
@@ -515,13 +559,18 @@ export class AssessmentService {
                     select: {
                         id: true,
                         examResults: {
-                            where: { academicSessionId, ...(termId ? { termId } : {}) },
+                            where: { academicSessionId, studentId: { in: studentIds }, ...(termId ? { termId } : {}) },
                             select: { studentId: true, score: true }
                         }
                     }
                 }
             }
         });
+        const scopedStudentIds = new Set(studentIds);
+        const scoredSubjects = subjects.filter((subject) =>
+            subject.continuousAssessments.some((ca) => ca.caResults.some((result) => typeof result.studentId === "number" && scopedStudentIds.has(result.studentId))) ||
+            subject.exams.some((exam) => exam.examResults.some((result) => typeof result.studentId === "number" && scopedStudentIds.has(result.studentId)))
+        );
 
         // 4. Build rows — one row per student
         const rows = students.map((student) => {
@@ -536,7 +585,7 @@ export class AssessmentService {
                 remark: string | null;
             }> = {};
 
-            for (const subject of subjects) {
+            for (const subject of scoredSubjects) {
                 const caTotal = subject.continuousAssessments.reduce((acc, ca) => {
                     const result = ca.caResults.find((r) => r.studentId === student.id);
                     return acc + Number(result?.score ?? 0);
@@ -583,7 +632,8 @@ export class AssessmentService {
         return {
             classId,
             academicSessionId,
-            subjects: subjects.map((s) => s.name),
+            subjectIds: scoredSubjects.map((s) => s.id),
+            subjects: scoredSubjects.map((s) => s.name),
             usePosition,
             rows: finalRows
         };
@@ -1742,6 +1792,7 @@ export class AssessmentService {
                 gender: true,
                 passportUrl: true,
                 classId: true,
+                classGroupId: true,
                 campusId: true,
                 class: { select: { id: true, name: true, customName: true, campusId: true, campus: { select: { name: true } } } },
                 academicSessionId: true
@@ -1811,6 +1862,24 @@ export class AssessmentService {
             const publishedIds = new Set(publishedRows.map((p: { publishedResult: { subjectId: number } }) => p.publishedResult.subjectId));
             classSubjects = classSubjects.filter((cs) => publishedIds.has(cs.subject.id));
         }
+
+        const enrollment = await prisma.studentEnrollment.findUnique({
+            where: { studentId_academicSessionId: { studentId, academicSessionId: sessionId } },
+            select: { classGroupId: true }
+        });
+        const classmateIds: number[] = await classmateIdsForSession(prisma, {
+            classId: student.classId,
+            sessionId,
+            classGroupId: enrollment ? enrollment.classGroupId : student.classGroupId
+        });
+        const scoredSubjectIds = await subjectIdsWithRecordedResults({
+            classId: student.classId,
+            subjectIds: classSubjects.map((cs) => cs.subject.id),
+            studentIds: [...new Set([...classmateIds, studentId])],
+            academicSessionId: sessionId,
+            termId
+        });
+        classSubjects = classSubjects.filter((cs) => scoredSubjectIds.has(cs.subject.id));
 
         // Get grading scheme for the class
         const gradingScheme = await prisma.gradingScheme.findFirst({

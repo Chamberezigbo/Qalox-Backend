@@ -458,7 +458,7 @@ model Student {
 
 model Parent {
   id        Int      @id @default(autoincrement())
-  email     String   @unique @db.VarChar(255)
+  email     String?  @unique @db.VarChar(255)
   password  String
   phone     String?  @db.VarChar(50)
   name      String   @db.VarChar(255)

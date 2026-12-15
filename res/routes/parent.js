@@ -9,7 +9,6 @@ const router = express.Router();
 const parentAuthController = new ParentAuthController();
 const parentController = new ParentController();
 
-router.post("/signup", parentAuthController.signup);
 router.post("/login", parentAuthController.login);
 router.post("/link-child", parentAuthMiddleware, parentAuthController.linkChild);
 

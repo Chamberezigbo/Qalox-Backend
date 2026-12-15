@@ -3,38 +3,26 @@ import prisma from "../../util/prisma";
 import { signParentToken } from "../../util/jwt";
 import { AppError } from "../../util/AppError";
 import { logLoginEvent } from "../../util/logLoginEvent";
+import { findParentByPhone, normalizeParentPhone } from "../../util/parentPhone";
 
 export class ParentAuthService {
-    async signup(data: { email: string; password: string; name: string; phone?: string }) {
-        const { email, password, name, phone } = data;
+    async login(data: { phone: string; password: string }, req?: import("express").Request) {
+        const { phone, password } = data;
+        const normalizedPhone = normalizeParentPhone(phone);
+        const parentMatch = await findParentByPhone(normalizedPhone);
+        if (!parentMatch) throw new AppError("Invalid phone number or password", 401);
 
-        const existing = await prisma.parent.findUnique({ where: { email } });
-        if (existing) throw new AppError("An account with this email already exists", 409);
-
-        const hashed = await bcrypt.hash(password, 10);
-        const parent = await prisma.parent.create({
-            data: { email, password: hashed, name, phone },
-        });
-
-        const token = signParentToken({ parentId: parent.id, role: "parent" });
-
-        return { token, parent: { id: parent.id, email: parent.email, name: parent.name } };
-    }
-
-    async login(data: { email: string; password: string }, req?: import("express").Request) {
-        const { email, password } = data;
-
-        const parent = await prisma.parent.findUnique({ where: { email } });
-        if (!parent) throw new AppError("Invalid email or password", 401);
+        const parent = await prisma.parent.findUnique({ where: { id: parentMatch.id } });
+        if (!parent) throw new AppError("Invalid phone number or password", 401);
 
         const valid = await bcrypt.compare(password, parent.password);
-        if (!valid) throw new AppError("Invalid email or password", 401);
+        if (!valid) throw new AppError("Invalid phone number or password", 401);
 
         const token = signParentToken({ parentId: parent.id, role: "parent" });
 
         await logLoginEvent({ actorType: "parent", actorId: parent.id, schoolId: undefined, req });
 
-        return { token, parent: { id: parent.id, email: parent.email, name: parent.name } };
+        return { token, parent: { id: parent.id, email: parent.email, phone: parent.phone, name: parent.name } };
     }
 
     /** Links a child to this parent account by verifying the submitted contact
@@ -47,7 +35,12 @@ export class ParentAuthService {
 
         const normalizedContact = contact.trim().toLowerCase();
         const matchesEmail = student.guardianEmail?.trim().toLowerCase() === normalizedContact;
-        const matchesPhone = student.guardianNumber?.replace(/\D/g, "") === contact.replace(/\D/g, "");
+        const normalizedContactPhone = normalizeParentPhone(contact);
+        const matchesPhone =
+            /^[+\d\s().-]+$/.test(contact.trim()) &&
+            normalizedContactPhone.length >= 7 &&
+            normalizedContactPhone.length <= 15 &&
+            normalizeParentPhone(student.guardianNumber ?? "") === normalizedContactPhone;
 
         if (!matchesEmail && !matchesPhone) {
             throw new AppError("The contact provided doesn't match our records for this student", 400);

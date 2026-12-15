@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 import prisma from "../../util/prisma";
 import { AppError } from "../../util/AppError";
+import { findParentByPhone, normalizeParentPhone } from "../../util/parentPhone";
 
 function generatePassword() {
     // Matches the shape the (previously fake) admin UI already generated —
@@ -13,6 +14,12 @@ function generatePassword() {
 /** Case/whitespace differences must never produce two accounts for the same person. */
 function normalizeEmail(email: string) {
     return email.trim().toLowerCase();
+}
+
+function validateEmail(email: string | null) {
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new AppError("Enter a valid email address or leave it blank", 400);
+    }
 }
 
 /** True when a Prisma unique-constraint violation was on the given field. */
@@ -26,8 +33,8 @@ function isUniqueViolationOn(error: unknown, field: string): boolean {
 interface CreateOrLinkInput {
     schoolId: number;
     name: string;
-    email: string;
-    phone?: string;
+    email?: string | null;
+    phone: string;
     registrationNumbers: string[];
     /** A prisma `where` on Student: the campuses a restricted admin can reach. */
     studentScope?: Record<string, unknown>;
@@ -110,27 +117,38 @@ export class AdminParentService {
         return { results, toLink };
     }
 
-    /**
-     * Creates a real Parent account (or reuses one that already exists for
-     * this email) and links it to every given student — the admin-driven
-     * counterpart to the parent's own self-signup + "link child" flow, which
-     * requires the parent to already know a matching guardian email/phone on
-     * the student record. Here the admin already has that authority directly.
-     */
+    /** Creates or reuses a parent account by phone and links the requested students. */
     async createOrLinkParent(input: CreateOrLinkInput) {
         const { schoolId, name, email, phone, registrationNumbers, studentScope = {} } = input;
 
         if (
             !name?.trim() ||
-            !email?.trim() ||
+            !phone?.trim() ||
             !Array.isArray(registrationNumbers) ||
             registrationNumbers.filter((r) => r?.trim()).length === 0
         ) {
-            throw new AppError("Parent name, email and at least one student registration number are required", 400);
+            throw new AppError("Parent name, phone number and at least one student registration number are required", 400);
         }
 
-        const normalizedEmail = normalizeEmail(email);
-        let parent = await prisma.parent.findUnique({ where: { email: normalizedEmail } });
+        const normalizedPhone = normalizeParentPhone(phone);
+        if (normalizedPhone.length < 7 || normalizedPhone.length > 15) {
+            throw new AppError("Enter a valid phone number", 400);
+        }
+        const normalizedEmail = email?.trim() ? normalizeEmail(email) : null;
+        validateEmail(normalizedEmail);
+
+        let parent = await findParentByPhone(normalizedPhone);
+        const emailParent = normalizedEmail
+            ? await prisma.parent.findUnique({ where: { email: normalizedEmail } })
+            : null;
+        if (parent && emailParent && parent.id !== emailParent.id) {
+            throw new AppError("This email and phone number belong to different parent accounts", 409);
+        }
+        if (emailParent?.phone && normalizeParentPhone(emailParent.phone) !== normalizedPhone) {
+            throw new AppError("This email already belongs to an account with a different phone number", 409);
+        }
+        if (!parent) parent = emailParent;
+
         let rawPassword: string | null = null;
 
         const { results, toLink } = await this.classifyLinks(schoolId, parent?.id ?? null, registrationNumbers, studentScope);
@@ -151,10 +169,10 @@ export class AdminParentService {
             const hashed = await bcrypt.hash(rawPassword, 10);
             try {
                 parent = await prisma.parent.create({
-                    data: { name: name.trim(), email: normalizedEmail, phone: phone?.trim() || null, password: hashed },
+                    data: { name: name.trim(), email: normalizedEmail, phone: normalizedPhone, password: hashed },
                 });
             } catch (error) {
-                if (isUniqueViolationOn(error, "email")) {
+                if (normalizedEmail && isUniqueViolationOn(error, "email")) {
                     // Lost a race with another request creating the same
                     // parent moments ago — reuse it instead of failing the
                     // whole submission. (The classification above ran
@@ -166,10 +184,22 @@ export class AdminParentService {
                     if (!parent) {
                         throw new AppError("A parent account with this email already exists — try again.", 409);
                     }
+                    if (parent.phone && normalizeParentPhone(parent.phone) !== normalizedPhone) {
+                        throw new AppError("This email already belongs to an account with a different phone number", 409);
+                    }
                 } else {
                     throw error;
                 }
             }
+        }
+        if (parent && (parent.phone !== normalizedPhone || (!parent.email && normalizedEmail))) {
+            parent = await prisma.parent.update({
+                where: { id: parent.id },
+                data: {
+                    phone: normalizedPhone,
+                    ...(!parent.email && normalizedEmail ? { email: normalizedEmail } : {}),
+                },
+            });
         }
 
         const linkedStudents: { id: number; name: string; registrationNumber: string }[] = [];
@@ -216,23 +246,37 @@ export class AdminParentService {
         return { id: parent.id, results, linkedStudents };
     }
 
-    /** Edits a parent's own contact details (name / email / phone). */
-    async updateParent(schoolId: number, parentId: number, input: { name?: string; email?: string; phone?: string }, studentScope: Record<string, unknown> = {}) {
+    /** Edits a parent's contact details, with email optional. */
+    async updateParent(schoolId: number, parentId: number, input: { name?: string; email?: string | null; phone?: string }, studentScope: Record<string, unknown> = {}) {
         const parent = await prisma.parent.findFirst({
             where: { id: parentId, children: { some: { schoolId, ...studentScope } } },
         });
         if (!parent) throw new AppError("Parent not found", 404);
 
-        const data: { name?: string; email?: string; phone?: string | null } = {};
+        const data: { name?: string; email?: string | null; phone?: string | null } = {};
         if (input.name?.trim()) data.name = input.name.trim();
-        if (input.phone !== undefined) data.phone = input.phone.trim() || null;
+        if (input.phone !== undefined) {
+            if (!input.phone.trim()) throw new AppError("Phone number is required", 400);
+            const normalizedPhone = normalizeParentPhone(input.phone);
+            if (normalizedPhone.length < 7 || normalizedPhone.length > 15) {
+                throw new AppError("Enter a valid phone number", 400);
+            }
+            const phoneParent = await findParentByPhone(normalizedPhone);
+            if (phoneParent && phoneParent.id !== parent.id) {
+                throw new AppError("Another parent account already uses this phone number", 409);
+            }
+            data.phone = normalizedPhone;
+        }
 
-        if (input.email?.trim()) {
-            const normalizedEmail = normalizeEmail(input.email);
+        if (input.email !== undefined) {
+            const normalizedEmail = input.email?.trim() ? normalizeEmail(input.email) : null;
+            validateEmail(normalizedEmail);
             if (normalizedEmail !== parent.email) {
-                const existing = await prisma.parent.findUnique({ where: { email: normalizedEmail } });
-                if (existing && existing.id !== parent.id) {
-                    throw new AppError("Another parent account already uses this email", 409);
+                if (normalizedEmail) {
+                    const existing = await prisma.parent.findUnique({ where: { email: normalizedEmail } });
+                    if (existing && existing.id !== parent.id) {
+                        throw new AppError("Another parent account already uses this email", 409);
+                    }
                 }
                 data.email = normalizedEmail;
             }
