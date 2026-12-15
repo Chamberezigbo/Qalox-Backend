@@ -32,10 +32,9 @@ function dateOnly(value) {
 /**
  * The date the school resumes after the term being viewed.
  *
- * The next term of the same session if there is one; for the session's last
- * term, the first term of the next session. A missing date is null so the card
- * shows a dash. It used to be today's date, which read as a real resumption
- * date on every last-term report card.
+ * The next term of the same session if it has a date; for the session's last
+ * term, the first term of the next session. If the next term has no date, use
+ * the selected term's configured date instead. Never substitute today's date.
  *
  * @param {Array<{ id: number, createdAt: Date, resumptionDate: Date | null }>} sessionTerms
  * @param {number | null} currentTermId
@@ -46,10 +45,12 @@ function resumptionDateFor(sessionTerms, currentTermId, nextSessionTerms = []) {
   const index = currentTermId ? ordered.findIndex((t) => t.id === currentTermId) : -1;
   if (index < 0) return null;
 
-  if (index < ordered.length - 1) return dateOnly(ordered[index + 1].resumptionDate);
+  if (index < ordered.length - 1) {
+    return dateOnly(ordered[index + 1].resumptionDate) ?? dateOnly(ordered[index].resumptionDate);
+  }
 
   const nextFirst = orderTerms(nextSessionTerms)[0];
-  return nextFirst ? dateOnly(nextFirst.resumptionDate) : null;
+  return dateOnly(nextFirst?.resumptionDate) ?? dateOnly(ordered[index].resumptionDate);
 }
 
 /**

@@ -143,6 +143,17 @@ describe("the student list still builds the same where", () => {
     });
   });
 
+  it("honors the requested page size up to 500", async () => {
+    await run(getStudentDetails, reqFor({ page: "2", pageSize: "500" }));
+    expect(mockPrisma.student.findMany.mock.calls[0][0].take).toBe(500);
+    expect(mockPrisma.student.findMany.mock.calls[0][0].skip).toBe(500);
+  });
+
+  it("caps oversized page sizes", async () => {
+    await run(getStudentDetails, reqFor({ pageSize: "1000" }));
+    expect(mockPrisma.student.findMany.mock.calls[0][0].take).toBe(500);
+  });
+
   it("answers { students, meta }", async () => {
     mockPrisma.student.findMany.mockResolvedValue([{ id: 1 }]);
     mockPrisma.student.count.mockResolvedValue(20);
@@ -151,6 +162,14 @@ describe("the student list still builds the same where", () => {
     expect(res.json).toHaveBeenCalledWith({
       students: [{ id: 1 }],
       meta: { total: 20, page: 2, pageSize: 9, totalPages: 3 },
+    });
+  });
+
+  it("reports the actual requested page size", async () => {
+    const { res } = await run(getStudentDetails, reqFor({ pageSize: "50" }));
+    expect(res.json).toHaveBeenCalledWith({
+      students: [],
+      meta: { total: 0, page: 1, pageSize: 50, totalPages: 0 },
     });
   });
 });

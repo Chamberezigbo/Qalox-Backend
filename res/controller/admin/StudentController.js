@@ -24,8 +24,12 @@ const {
 
 exports.getStudentDetails = async (req, res, next) => {
   try {
-    const { page = 1 } = req.query;
-    const take = 9;
+    const requestedPage = Number.parseInt(req.query.page, 10);
+    const requestedPageSize = Number.parseInt(req.query.pageSize, 10);
+    const page = Number.isFinite(requestedPage) ? Math.max(1, requestedPage) : 1;
+    const take = Number.isFinite(requestedPageSize)
+      ? Math.min(Math.max(requestedPageSize, 1), 500)
+      : 9;
     const skip = (page - 1) * take;
 
     if (!req.schoolId) {
@@ -61,7 +65,7 @@ exports.getStudentDetails = async (req, res, next) => {
     res.status(200).json({
       students, meta: {
         total,
-        page: parseInt(page),
+        page,
         pageSize: take,
         totalPages: Math.ceil(total / take),
       },

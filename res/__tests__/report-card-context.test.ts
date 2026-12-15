@@ -26,8 +26,13 @@ describe("resumptionDateFor", () => {
   });
 
   it("is null, not today, when nothing is set", () => {
-    expect(resumptionDateFor(terms, 3, [])).toBeNull();
+    expect(resumptionDateFor([term(1, 1), term(2, 2)], 2, [])).toBeNull();
     expect(resumptionDateFor([term(1, 1), term(2, 2)], 1, [])).toBeNull();
+  });
+
+  it("falls back to the selected term's date when the next term has no date", () => {
+    expect(resumptionDateFor([term(1, 1, "2026-01-10"), term(2, 2)], 1, [])).toBe("2026-01-10");
+    expect(resumptionDateFor([term(1, 1, "2026-09-14")], 1, [])).toBe("2026-09-14");
   });
 
   it("orders by createdAt even when the rows arrive jumbled", () => {
