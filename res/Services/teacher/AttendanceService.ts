@@ -12,23 +12,26 @@ type MarkRecord = { studentId: number; status: AttendanceStatus };
 const toDateOnly = (date: string) => new Date(`${date}T00:00:00.000Z`);
 
 export class AttendanceService {
-    /** Confirms the teacher is actually assigned to this class before allowing any read/write. */
-    private async assertAssignedToClass(staffId: number, classId: number) {
-        const assignment = await prisma.teacherAssignment.findFirst({ where: { staffId, classId } });
-        if (!assignment) throw new Error("You are not assigned to this class");
-    }
-
-    /** When a groupId is given, confirms it actually belongs to this class before it's used to filter anything. */
-    private async assertGroupBelongsToClass(classId: number, groupId?: number | null) {
-        if (groupId == null) return;
-        const group = await prisma.classGroup.findFirst({ where: { id: groupId, classId } });
-        if (!group) throw new Error("That group does not belong to the selected class");
+    /**
+     * Attendance belongs to the class teacher alone: the class's own class teacher when no
+     * group is picked, or the group's class teacher when one is. A subject teacher who is
+     * merely assigned to teach in the class is refused.
+     */
+    private async assertClassTeacher(staffId: number, schoolId: number, classId: number, groupId?: number | null) {
+        const cls = await prisma.class.findFirst({ where: { id: classId, schoolId }, select: { staffId: true } });
+        if (!cls) throw new Error("You are not the class teacher of this class");
+        if (groupId != null) {
+            const group = await prisma.classGroup.findFirst({ where: { id: groupId, classId }, select: { staffId: true } });
+            if (!group) throw new Error("That group does not belong to the selected class");
+            if (group.staffId !== staffId) throw new Error("You are not the class teacher of this class");
+        } else if (cls.staffId !== staffId) {
+            throw new Error("You are not the class teacher of this class");
+        }
     }
 
     async markAttendance(input: { staffId: number; schoolId: number; classId: number; groupId?: number | null; date: string; records: MarkRecord[] }) {
         const { staffId, schoolId, classId, groupId, date, records } = input;
-        await this.assertAssignedToClass(staffId, classId);
-        await this.assertGroupBelongsToClass(classId, groupId);
+        await this.assertClassTeacher(staffId, schoolId, classId, groupId);
 
         if (!Array.isArray(records) || records.length === 0) {
             throw new Error("records must be a non-empty array");
@@ -140,8 +143,7 @@ export class AttendanceService {
 
     async getAttendance(input: { staffId: number; schoolId: number; classId: number; groupId?: number | null; date: string }) {
         const { staffId, schoolId, classId, groupId, date } = input;
-        await this.assertAssignedToClass(staffId, classId);
-        await this.assertGroupBelongsToClass(classId, groupId);
+        await this.assertClassTeacher(staffId, schoolId, classId, groupId);
 
         const day = toDateOnly(date);
 
@@ -173,8 +175,7 @@ export class AttendanceService {
 
     async getAttendanceReport(input: { staffId: number; schoolId: number; classId: number; groupId?: number | null; startDate: string; endDate: string }) {
         const { staffId, schoolId, classId, groupId, startDate, endDate } = input;
-        await this.assertAssignedToClass(staffId, classId);
-        await this.assertGroupBelongsToClass(classId, groupId);
+        await this.assertClassTeacher(staffId, schoolId, classId, groupId);
 
         const [students, records] = await Promise.all([
             prisma.student.findMany({

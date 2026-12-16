@@ -31,7 +31,7 @@ export class AttendanceController {
 
             return res.json({ success: true, data: result });
         } catch (err) {
-            if (err instanceof Error && err.message === "You are not assigned to this class") {
+            if (err instanceof Error && err.message === "You are not the class teacher of this class") {
                 return res.status(403).json({ success: false, message: err.message });
             }
             if (err instanceof Error && err.message === "That group does not belong to the selected class") {
@@ -60,7 +60,7 @@ export class AttendanceController {
 
             return res.json({ success: true, data: result });
         } catch (err) {
-            if (err instanceof Error && err.message === "You are not assigned to this class") {
+            if (err instanceof Error && err.message === "You are not the class teacher of this class") {
                 return res.status(403).json({ success: false, message: err.message });
             }
             if (err instanceof Error && err.message === "That group does not belong to the selected class") {
@@ -90,7 +90,7 @@ export class AttendanceController {
 
             return res.json({ success: true, data: result });
         } catch (err) {
-            if (err instanceof Error && err.message === "You are not assigned to this class") {
+            if (err instanceof Error && err.message === "You are not the class teacher of this class") {
                 return res.status(403).json({ success: false, message: err.message });
             }
             if (err instanceof Error && err.message === "That group does not belong to the selected class") {
