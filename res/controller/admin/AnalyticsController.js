@@ -81,7 +81,7 @@ exports.getCampusAnalytics = async (req, res, next) => {
       // A campus-restricted admin gets analytics for their campuses only; every figure
       // below is worked out per campus, so nothing from another campus is included.
       prisma.campus.findMany({ where: { schoolId, ...(campusScope.isRestricted(req) ? { id: { in: req.campusIds } } : {}) } }),
-      prisma.class.findMany({ where: { schoolId }, select: { id: true, campusId: true, department: true } }),
+      prisma.class.findMany({ where: { schoolId }, select: { id: true, campusId: true, department: true, name: true, customName: true } }),
       prisma.student.findMany({ where: { schoolId }, select: { id: true, campusId: true, classId: true, createdAt: true } }),
       prisma.publishedResultRow.findMany({
         where: { publishedResult: { class: { schoolId } } },
@@ -157,6 +157,21 @@ exports.getCampusAnalytics = async (req, res, next) => {
         .filter((d) => d.name !== "Unspecified" && d.students > 0)
         .sort((a, b) => b.passRate - a.passRate)[0];
 
+      // Best class — a pass rate per class means something for every class,
+      // junior or senior, whether or not departments are tagged.
+      const classStats = campusClasses.map((c) => ({
+        name: c.customName || c.name,
+        passRate: computePassRate(
+          campusResultRows.filter((r) => classIdByRowId.get(r.id) === c.id),
+          classIdByRowId,
+          failGradeByClass
+        ),
+        students: campusStudents.filter((s) => s.classId === c.id).length,
+      }));
+      const bestClassCandidate = classStats
+        .filter((c) => c.passRate !== null && c.students > 0)
+        .sort((a, b) => b.passRate - a.passRate || b.students - a.students)[0];
+
       // Monthly revenue (last 6 months)
       const monthlyRevenue = months.map(({ key, label }) => ({
         month: label,
@@ -183,6 +198,10 @@ exports.getCampusAnalytics = async (req, res, next) => {
         totalRevenue,
         revenueTarget: campus.revenueTarget ?? 0,
         bestDepartment: bestDeptCandidate?.name ?? "Unspecified",
+        // Null until a class has published, classifiable results.
+        bestClass: bestClassCandidate
+          ? { name: bestClassCandidate.name, passRate: bestClassCandidate.passRate, students: bestClassCandidate.students }
+          : null,
         departments: departments.map((d) => ({ name: d.name, passRate: d.passRate, students: d.students })),
         monthlyRevenue,
         enrollmentGrowth,
