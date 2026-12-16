@@ -30,6 +30,19 @@ export class AdminParentController {
         }
     };
 
+    bulkCreate = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { parents } = req.body;
+            const data = await this.service.bulkCreateParents(req.schoolId, parents, campusScope.studentWhere(req));
+
+            return res.status(201).json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
     update = async (req: AdminRequest, res: Response, next: NextFunction) => {
         try {
             if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });

@@ -223,6 +223,160 @@ export class AdminParentService {
         };
     }
 
+    /**
+     * Creates parent accounts from an uploaded list of { name, phone, email? } rows.
+     *
+     * Children are found through the students' guardian phone number (set when
+     * students were created or bulk-imported): every student whose Parent Phone
+     * matches the row's phone is linked. A row that matches no student is skipped
+     * rather than creating an orphan account no list would ever show.
+     */
+    async bulkCreateParents(
+        schoolId: number,
+        rows: Array<{ name?: string; phone?: string; email?: string | null }>,
+        studentScope: Record<string, unknown> = {}
+    ) {
+        if (!Array.isArray(rows) || rows.length === 0) {
+            throw new AppError("Upload at least one parent row", 400);
+        }
+        if (rows.length > 500) {
+            throw new AppError("Upload at most 500 parents at a time", 400);
+        }
+
+        // Every student whose guardian phone can identify a parent, grouped once by
+        // that phone, so each row is a map lookup instead of a query.
+        const students = await prisma.student.findMany({
+            where: { schoolId, guardianNumber: { not: null }, ...studentScope },
+            select: { id: true, name: true, surname: true, registrationNumber: true, parentId: true, guardianNumber: true },
+        });
+        const byGuardianPhone = new Map<string, typeof students>();
+        for (const student of students) {
+            const digits = (student.guardianNumber ?? "").replace(/\D/g, "");
+            if (digits.length < 7) continue;
+            const key = normalizeParentPhone(student.guardianNumber as string);
+            const group = byGuardianPhone.get(key);
+            if (group) group.push(student);
+            else byGuardianPhone.set(key, [student]);
+        }
+
+        type CreatedParent = {
+            id: number; name: string; email: string | null; phone: string | null;
+            password: string; children: { id: number; name: string; registrationNumber: string }[];
+        };
+        type ExistingParent = {
+            id: number; name: string; phone: string | null;
+            newlyLinked: { id: number; name: string; registrationNumber: string }[];
+        };
+        type SkippedRow = { row: number; name: string; phone: string; reason: string };
+
+        const created: CreatedParent[] = [];
+        const linkedToExisting: ExistingParent[] = [];
+        const skipped: SkippedRow[] = [];
+        const seenPhones = new Map<string, number>();
+
+        for (let i = 0; i < rows.length; i++) {
+            const rowNumber = i + 1;
+            const name = typeof rows[i]?.name === "string" ? (rows[i].name as string).trim() : "";
+            const rawPhone = typeof rows[i]?.phone === "string" ? (rows[i].phone as string).trim() : "";
+            const rawEmail = typeof rows[i]?.email === "string" ? (rows[i].email as string).trim() : "";
+            const skip = (reason: string) => skipped.push({ row: rowNumber, name, phone: rawPhone, reason });
+
+            try {
+                if (!name || !rawPhone) {
+                    skip("Name and phone number are required");
+                    continue;
+                }
+                const normalizedPhone = normalizeParentPhone(rawPhone);
+                if (normalizedPhone.length < 7 || normalizedPhone.length > 15) {
+                    skip("Enter a valid phone number");
+                    continue;
+                }
+                const firstRowWithPhone = seenPhones.get(normalizedPhone);
+                if (firstRowWithPhone) {
+                    skip(`Same phone number as row ${firstRowWithPhone} of this file`);
+                    continue;
+                }
+                seenPhones.set(normalizedPhone, rowNumber);
+
+                const normalizedEmail = rawEmail ? normalizeEmail(rawEmail) : null;
+                validateEmail(normalizedEmail);
+
+                const existing = await findParentByPhone(normalizedPhone);
+                const emailParent = normalizedEmail
+                    ? await prisma.parent.findUnique({ where: { email: normalizedEmail } })
+                    : null;
+                if (emailParent && (!existing || emailParent.id !== existing.id)) {
+                    skip("Another parent account already uses this email");
+                    continue;
+                }
+
+                const matching = byGuardianPhone.get(normalizedPhone) ?? [];
+                const linkable = matching.filter((s) => s.parentId === null);
+
+                if (existing) {
+                    const newlyLinked: { id: number; name: string; registrationNumber: string }[] = [];
+                    for (const student of linkable) {
+                        await prisma.student.update({ where: { id: student.id }, data: { parentId: existing.id } });
+                        student.parentId = existing.id;
+                        newlyLinked.push({ id: student.id, name: `${student.name} ${student.surname}`, registrationNumber: student.registrationNumber ?? "" });
+                    }
+                    linkedToExisting.push({ id: existing.id, name: existing.name, phone: existing.phone, newlyLinked });
+                    continue;
+                }
+
+                if (linkable.length === 0) {
+                    skip(
+                        matching.length === 0
+                            ? "No student's Parent Phone matches this number — correct it, or use Create Parent to pick the children"
+                            : "Every student with this Parent Phone is already linked to another parent account"
+                    );
+                    continue;
+                }
+
+                const rawPassword = generatePassword();
+                const hashed = await bcrypt.hash(rawPassword, 10);
+                let parent;
+                try {
+                    parent = await prisma.parent.create({
+                        data: { name, email: normalizedEmail, phone: normalizedPhone, password: hashed },
+                    });
+                } catch (error) {
+                    if (isUniqueViolationOn(error, "email")) {
+                        skip("Another parent account already uses this email");
+                        continue;
+                    }
+                    throw error;
+                }
+
+                const children: { id: number; name: string; registrationNumber: string }[] = [];
+                for (const student of linkable) {
+                    await prisma.student.update({ where: { id: student.id }, data: { parentId: parent.id } });
+                    student.parentId = parent.id;
+                    children.push({ id: student.id, name: `${student.name} ${student.surname}`, registrationNumber: student.registrationNumber ?? "" });
+                }
+
+                created.push({
+                    id: parent.id,
+                    name: parent.name,
+                    email: parent.email,
+                    phone: parent.phone,
+                    // Shown (and downloadable) once, right after the upload — only the hash is stored.
+                    password: rawPassword,
+                    children,
+                });
+            } catch (error) {
+                skip(error instanceof AppError ? error.message : "Could not process this row");
+            }
+        }
+
+        return {
+            created,
+            linkedToExisting,
+            skipped,
+            totals: { rows: rows.length, created: created.length, linkedToExisting: linkedToExisting.length, skipped: skipped.length },
+        };
+    }
+
     /** Links one or more additional students to an already-existing parent. */
     async linkChildren(schoolId: number, parentId: number, registrationNumbers: string[], studentScope: Record<string, unknown> = {}) {
         if (!Array.isArray(registrationNumbers) || registrationNumbers.filter((r) => r?.trim()).length === 0) {
