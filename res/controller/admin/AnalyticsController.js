@@ -172,6 +172,11 @@ exports.getCampusAnalytics = async (req, res, next) => {
         .filter((c) => c.passRate !== null && c.students > 0)
         .sort((a, b) => b.passRate - a.passRate || b.students - a.students)[0];
 
+      // Every class with students, best first; classes still waiting on results sort last.
+      const classPerformance = classStats
+        .filter((c) => c.students > 0 || c.passRate !== null)
+        .sort((a, b) => (b.passRate ?? -1) - (a.passRate ?? -1) || b.students - a.students);
+
       // Monthly revenue (last 6 months)
       const monthlyRevenue = months.map(({ key, label }) => ({
         month: label,
@@ -203,6 +208,7 @@ exports.getCampusAnalytics = async (req, res, next) => {
           ? { name: bestClassCandidate.name, passRate: bestClassCandidate.passRate, students: bestClassCandidate.students }
           : null,
         departments: departments.map((d) => ({ name: d.name, passRate: d.passRate, students: d.students })),
+        classPerformance,
         monthlyRevenue,
         enrollmentGrowth,
       };
