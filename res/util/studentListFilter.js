@@ -36,12 +36,14 @@ function buildStudentListWhere(req, filters = {}) {
   // (below) is added whether or not one is named, so omitting it shows no more.
   const namedCampus = campusScope.resolveCampusParam(req, campusId);
   if (namedCampus !== undefined) filter.campusId = namedCampus;
-  // Matches either name field — a search for "Daniel" should surface a
-  // student named Daniel just as much as one whose surname is Daniel.
+  // Matches either name field or the registration number — a search for "Daniel"
+  // should surface a student named Daniel just as much as one whose surname is
+  // Daniel, and typing "CJWS-1020" should find that exact student.
   if (name) {
     filter.OR = [
       { name: { contains: name } },
       { surname: { contains: name } },
+      { registrationNumber: { contains: name } },
     ];
   }
   if (gender) filter.gender = gender;
