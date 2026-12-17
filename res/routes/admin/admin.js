@@ -563,6 +563,8 @@ router.post("/parents/bulk", auth.authenticateSchoolLevelAdmin, auth.requirePerm
 router.post("/parents/bulk-children/preview", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.bulkChildrenPreview);
 router.post("/parents/bulk-children/commit", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.bulkChildrenCommit);
 router.post("/parents/:id/link-override", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.linkChildOverride);
+router.post("/parents/bulk-reset-password", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.bulkResetPasswords);
+router.post("/parents/:id/mark-shared", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.markShared);
 router.get("/parents", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.list);
 router.patch("/parents/:id", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.update);
 router.patch("/parents/:id/reset-password", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.PARENTS_MANAGE), auth.attachSchoolId, adminParentController.resetPassword);

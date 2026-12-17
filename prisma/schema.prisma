@@ -466,6 +466,11 @@ model Parent {
   // re-send it from Parent Credentials. Cleared the moment the parent sets
   // their own password — from then on nobody can read it.
   generatedPassword String? @db.VarChar(100)
+  // When the admin last shared the credentials from Parent Credentials, per
+  // channel. Cleared on a password reset — a new password must be re-sent.
+  smsSentAt        DateTime?
+  whatsappSentAt   DateTime?
+  credsCopiedAt    DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

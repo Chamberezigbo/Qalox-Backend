@@ -129,11 +129,12 @@ export class AdminParentController {
         try {
             if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
-            const { page, pageSize, search } = req.query;
+            const { page, pageSize, search, shared } = req.query;
             const data = await this.service.list(req.schoolId, campusScope.studentWhere(req), {
                 page: page !== undefined ? Number(page) : undefined,
                 pageSize: pageSize !== undefined ? Number(pageSize) : undefined,
                 search: typeof search === "string" ? search : undefined,
+                shared: typeof shared === "string" ? shared : undefined,
             });
             return res.json({ success: true, data });
         } catch (err) {
@@ -146,6 +147,39 @@ export class AdminParentController {
             if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
             const data = await this.service.resetPassword(req.schoolId, Number(req.params.id), campusScope.studentWhere(req));
+            return res.json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    markShared = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { channel } = req.body;
+            const data = await this.service.markShared(
+                req.schoolId,
+                Number(req.params.id),
+                String(channel ?? ""),
+                campusScope.studentWhere(req),
+            );
+            return res.json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    bulkResetPasswords = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { parentIds, all } = req.body;
+            const data = await this.service.bulkResetPasswords(
+                req.schoolId,
+                { parentIds, all: all === true },
+                campusScope.studentWhere(req),
+            );
             return res.json({ success: true, data });
         } catch (err) {
             next(err);

@@ -888,21 +888,112 @@ export class AdminParentService {
 
         const rawPassword = generatePassword();
         const hashed = await bcrypt.hash(rawPassword, 10);
-        await prisma.parent.update({ where: { id: parent.id }, data: { password: hashed, generatedPassword: rawPassword } });
+        await prisma.parent.update({
+            where: { id: parent.id },
+            // A new password hasn't been sent to anyone yet, so the
+            // SMS/WhatsApp/copied markers start over.
+            data: { password: hashed, generatedPassword: rawPassword, smsSentAt: null, whatsappSentAt: null, credsCopiedAt: null },
+        });
 
         return { id: parent.id, password: rawPassword };
+    }
+
+    /**
+     * Records that the admin shared this parent's credentials over a channel,
+     * so the portal can show which parents have already been contacted.
+     */
+    async markShared(
+        schoolId: number,
+        parentId: number,
+        channel: string,
+        studentScope: Record<string, unknown> = {},
+    ) {
+        const fieldByChannel: Record<string, "smsSentAt" | "whatsappSentAt" | "credsCopiedAt"> = {
+            sms: "smsSentAt",
+            whatsapp: "whatsappSentAt",
+            copied: "credsCopiedAt",
+        };
+        const field = fieldByChannel[channel];
+        if (!field) throw new AppError("channel must be sms, whatsapp or copied", 400);
+
+        const parent = await prisma.parent.findFirst({
+            where: { id: parentId, children: { some: { schoolId, ...studentScope } } },
+            select: { id: true },
+        });
+        if (!parent) throw new AppError("Parent not found", 404);
+
+        const at = new Date();
+        await prisma.parent.update({ where: { id: parent.id }, data: { [field]: at } });
+        return { id: parent.id, channel, at };
+    }
+
+    /**
+     * Resets many parents' passwords at once. Pass parentIds to reset a
+     * selection, or all=true to reset every parent in this school (and campus
+     * scope). Each parent gets a fresh readable password, returned here and
+     * stored in generatedPassword so it stays visible in the credentials table.
+     */
+    async bulkResetPasswords(
+        schoolId: number,
+        opts: { parentIds?: number[]; all?: boolean },
+        studentScope: Record<string, unknown> = {},
+    ) {
+        const ids = Array.isArray(opts.parentIds) ? opts.parentIds.map(Number).filter((n) => Number.isInteger(n)) : [];
+        if (!opts.all && ids.length === 0) {
+            throw new AppError("Select at least one parent, or pass all=true", 400);
+        }
+
+        const where: Record<string, unknown> = { children: { some: { schoolId, ...studentScope } } };
+        if (!opts.all) where.id = { in: ids };
+
+        const parents = await prisma.parent.findMany({
+            where,
+            select: { id: true, name: true, phone: true, email: true },
+        });
+        if (parents.length === 0) throw new AppError("No matching parents found", 404);
+
+        const withPasswords = await Promise.all(
+            parents.map(async (p: { id: number; name: string | null; phone: string | null; email: string | null }) => {
+                const password = generateReadablePassword();
+                const hashed = await bcrypt.hash(password, 10);
+                return { ...p, password, hashed };
+            }),
+        );
+
+        await prisma.$transaction(async (tx: any) => {
+            for (const p of withPasswords) {
+                await tx.parent.update({
+                    where: { id: p.id },
+                    // Fresh password — the share markers start over too.
+                    data: { password: p.hashed, generatedPassword: p.password, smsSentAt: null, whatsappSentAt: null, credsCopiedAt: null },
+                });
+            }
+        });
+
+        return {
+            updated: withPasswords.length,
+            parents: withPasswords.map(({ hashed: _hashed, ...rest }) => rest),
+        };
     }
 
     /** Every parent with at least one child in this school. */
     async list(
         schoolId: number,
         studentScope: Record<string, unknown> = {},
-        opts: { page?: number; pageSize?: number; search?: string } = {},
+        opts: { page?: number; pageSize?: number; search?: string; shared?: string } = {},
     ) {
         const childScope = { schoolId, ...studentScope };
         const baseWhere = { children: { some: childScope } };
+        // The "what have I already sent out?" tabs on the portal.
+        const sharedWhere: Record<string, Record<string, unknown>> = {
+            sms: { smsSentAt: { not: null } },
+            whatsapp: { whatsappSentAt: { not: null } },
+            copied: { credsCopiedAt: { not: null } },
+            none: { smsSentAt: null, whatsappSentAt: null, credsCopiedAt: null },
+        };
+        const sharedFilter = opts.shared && sharedWhere[opts.shared] ? sharedWhere[opts.shared] : {};
         const search = (opts.search ?? "").trim();
-        const where = search
+        const searchWhere = search
             ? {
                   ...baseWhere,
                   OR: [
@@ -924,6 +1015,7 @@ export class AdminParentService {
                   ],
               }
             : baseWhere;
+        const where = { ...searchWhere, ...sharedFilter };
 
         const include = {
             children: {
@@ -937,6 +1029,9 @@ export class AdminParentService {
             email: string | null;
             phone: string | null;
             generatedPassword: string | null;
+            smsSentAt: Date | null;
+            whatsappSentAt: Date | null;
+            credsCopiedAt: Date | null;
             createdAt: Date;
             children: { id: number; name: string; surname: string; registrationNumber: string }[];
         }) => ({
@@ -946,6 +1041,9 @@ export class AdminParentService {
             phone: p.phone,
             // The school-issued password — null once the parent set their own.
             generatedPassword: p.generatedPassword,
+            smsSentAt: p.smsSentAt,
+            whatsappSentAt: p.whatsappSentAt,
+            credsCopiedAt: p.credsCopiedAt,
             createdAt: p.createdAt,
             children: p.children.map((c) => ({ id: c.id, name: `${c.name} ${c.surname}`, registrationNumber: c.registrationNumber })),
         });
@@ -960,7 +1058,7 @@ export class AdminParentService {
         const page = Math.max(1, Math.floor(Number(opts.page)) || 1);
         const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts.pageSize)) || 20));
 
-        const [parents, total, totalParents, smsReady, childrenLinked] = await Promise.all([
+        const [parents, total, totalParents, smsReady, childrenLinked, smsSent, whatsappSent, copied] = await Promise.all([
             prisma.parent.findMany({
                 where,
                 include,
@@ -970,9 +1068,13 @@ export class AdminParentService {
             }),
             prisma.parent.count({ where }),
             prisma.parent.count({ where: baseWhere }),
-            // The stat cards describe the whole school, so they ignore the search.
+            // The stat cards and tab counts describe the whole school, so
+            // they ignore the search and the active tab.
             prisma.parent.count({ where: { ...baseWhere, phone: { not: null } } }),
             prisma.student.count({ where: { ...childScope, parentId: { not: null } } }),
+            prisma.parent.count({ where: { ...baseWhere, ...sharedWhere.sms } }),
+            prisma.parent.count({ where: { ...baseWhere, ...sharedWhere.whatsapp } }),
+            prisma.parent.count({ where: { ...baseWhere, ...sharedWhere.copied } }),
         ]);
 
         return {
@@ -980,7 +1082,7 @@ export class AdminParentService {
             total,
             page,
             pageSize,
-            stats: { totalParents, smsReady, childrenLinked },
+            stats: { totalParents, smsReady, childrenLinked, smsSent, whatsappSent, copied },
         };
     }
 }

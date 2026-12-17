@@ -2,7 +2,7 @@ export {};
 
 jest.mock("../util/prisma", () => {
     const tx = {
-        parent: { create: jest.fn() },
+        parent: { create: jest.fn(), update: jest.fn() },
         student: { updateMany: jest.fn() },
     };
     return {
@@ -26,7 +26,7 @@ const db = prisma as unknown as {
     parent: { findMany: jest.Mock; findUnique: jest.Mock; findFirst: jest.Mock; create: jest.Mock };
     student: { findMany: jest.Mock; findFirst: jest.Mock; update: jest.Mock; updateMany: jest.Mock };
     $transaction: jest.Mock;
-    __tx: { parent: { create: jest.Mock }; student: { updateMany: jest.Mock } };
+    __tx: { parent: { create: jest.Mock; update: jest.Mock }; student: { updateMany: jest.Mock } };
 };
 const hash = bcrypt.hash as jest.Mock;
 
@@ -357,5 +357,64 @@ describe("linkChildOverride — the explicit admin override", () => {
             service.linkChildOverride(SCHOOL, 9, { registrationNumber: "CJWS-9255-STD" }, {}, 42),
         ).rejects.toThrow("different parent");
         expect(db.student.update).not.toHaveBeenCalled();
+    });
+});
+
+describe("bulkResetPasswords", () => {
+    const schoolParents = [
+        { id: 1, name: "Mrs Amaje Ann", phone: "2347030581103", email: null },
+        { id: 2, name: "Mr Onyechesi", phone: "2348104338383", email: null },
+        { id: 3, name: "Mrs Bibiana", phone: "2348012345678", email: null },
+    ];
+
+    it("resets every selected parent with a fresh readable password, hashed + stored in generatedPassword", async () => {
+        db.parent.findMany.mockResolvedValue(schoolParents.slice(0, 2));
+
+        const result = await service.bulkResetPasswords(SCHOOL, { parentIds: [1, 2] }, {});
+
+        expect(db.parent.findMany).toHaveBeenCalledWith(
+            expect.objectContaining({ where: expect.objectContaining({ id: { in: [1, 2] } }) }),
+        );
+        expect(result.updated).toBe(2);
+        expect(db.__tx.parent.update).toHaveBeenCalledTimes(2);
+        for (const p of result.parents) {
+            expect(p.password).toMatch(/^Qalox-[a-zA-Z2-9]{8}$/);
+            expect(p.password.slice(6)).not.toMatch(/[01OIlio]/);
+        }
+        expect(db.__tx.parent.update).toHaveBeenCalledWith({
+            where: { id: 1 },
+            data: {
+                password: "hashed-pw",
+                generatedPassword: result.parents.find((p: { id: number }) => p.id === 1)!.password,
+                // A fresh password means nothing has been sent out yet.
+                smsSentAt: null,
+                whatsappSentAt: null,
+                credsCopiedAt: null,
+            },
+        });
+    });
+
+    it("all=true resets every parent in the school without an id filter", async () => {
+        db.parent.findMany.mockResolvedValue(schoolParents);
+
+        const result = await service.bulkResetPasswords(SCHOOL, { all: true }, {});
+
+        const where = db.parent.findMany.mock.calls[0][0].where;
+        expect(where.id).toBeUndefined();
+        expect(where.children).toBeDefined();
+        expect(result.updated).toBe(3);
+        expect(db.__tx.parent.update).toHaveBeenCalledTimes(3);
+    });
+
+    it("refuses an empty selection", async () => {
+        await expect(service.bulkResetPasswords(SCHOOL, { parentIds: [] }, {})).rejects.toThrow("at least one parent");
+        expect(db.$transaction).not.toHaveBeenCalled();
+    });
+
+    it("404s when none of the ids belong to this school", async () => {
+        db.parent.findMany.mockResolvedValue([]);
+
+        await expect(service.bulkResetPasswords(SCHOOL, { parentIds: [999] }, {})).rejects.toThrow("No matching parents");
+        expect(db.$transaction).not.toHaveBeenCalled();
     });
 });
