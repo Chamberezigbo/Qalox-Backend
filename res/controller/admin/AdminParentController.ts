@@ -43,6 +43,30 @@ export class AdminParentController {
         }
     };
 
+    bulkChildrenPreview = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { rows } = req.body;
+            const data = await this.service.bulkChildrenUpload(req.schoolId, rows, campusScope.studentWhere(req), false);
+            return res.json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    bulkChildrenCommit = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { rows } = req.body;
+            const data = await this.service.bulkChildrenUpload(req.schoolId, rows, campusScope.studentWhere(req), true);
+            return res.status(201).json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
     update = async (req: AdminRequest, res: Response, next: NextFunction) => {
         try {
             if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });

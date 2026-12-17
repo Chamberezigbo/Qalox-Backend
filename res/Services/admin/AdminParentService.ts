@@ -54,6 +54,75 @@ interface LinkCandidate {
     name: string;
 }
 
+// ---------------- Bulk children upload (one row per child, linked by Reg No) ----------------
+
+/** One data row of the children-based bulk upload file. */
+export interface BulkChildRow {
+    /** The file's line number, for error messages. Falls back to the array position. */
+    row?: number;
+    parentName?: string;
+    phone?: string;
+    altPhone?: string | null;
+    email?: string | null;
+    regNo?: string;
+}
+
+/**
+ * The strict phone rule for this upload: strip spaces, dashes and a leading
+ * "+", turn a leading 0 into 234, then demand exactly 13 digits. Anything
+ * else is rejected (flagged for review), never guessed at.
+ */
+export function normalizeStrictPhone(raw: string): string | null {
+    let digits = raw.replace(/[\s-]/g, "");
+    if (digits.startsWith("+")) digits = digits.slice(1);
+    if (!/^\d+$/.test(digits)) return null;
+    if (digits.startsWith("0") && !digits.startsWith("00")) digits = `234${digits.slice(1)}`;
+    return digits.length === 13 && digits.startsWith("234") ? digits : null;
+}
+
+/** "cjws-7375- STD" → "CJWS-7375-STD". */
+export function normalizeRegNo(raw: string): string {
+    return raw.toUpperCase().replace(/\s+/g, "");
+}
+
+const NAME_TITLES = new Set([
+    "mr", "mrs", "miss", "ms", "dr", "chief", "engr", "rev", "pastor",
+    "alhaji", "hajia", "barr", "prof", "sir", "lady", "late", "and",
+]);
+
+function nameTokens(name: string): string[] {
+    return name
+        .toLowerCase()
+        .replace(/[^a-z\s]/g, " ")
+        .split(/\s+/)
+        .filter((t) => t && !NAME_TITLES.has(t));
+}
+
+/**
+ * "Clearly different" names share no real name token once titles are
+ * stripped: "Mr & Mrs Egwuda" vs "Mr Ezealor Ekene" conflicts, while
+ * "Mrs Amaje Ann" vs "Amaje Ann" does not. Empty names never conflict.
+ */
+export function namesConflict(stored: string, uploaded: string): boolean {
+    const a = nameTokens(stored);
+    const b = nameTokens(uploaded);
+    if (a.length === 0 || b.length === 0) return false;
+    return !a.some((token) => b.includes(token));
+}
+
+// No 0/O, 1/l/I/i or o — these passwords get read out over the phone.
+const SAFE_PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    .replace(/[ilo]/g, "")
+    .replace(/[IO]/g, "");
+
+function generateReadablePassword(): string {
+    let body = "";
+    for (let i = 0; i < 8; i++) {
+        body += SAFE_PASSWORD_ALPHABET[crypto.randomInt(SAFE_PASSWORD_ALPHABET.length)];
+    }
+    return `Qalox-${body}`;
+}
+
 export class AdminParentService {
     /**
      * Looks up every requested registration number and sorts them into
@@ -374,6 +443,253 @@ export class AdminParentService {
             linkedToExisting,
             skipped,
             totals: { rows: rows.length, created: created.length, linkedToExisting: linkedToExisting.length, skipped: skipped.length },
+        };
+    }
+
+    /**
+     * The children-based bulk upload: one row per child, linked to existing
+     * students by Reg No, grouped into one parent per normalised phone.
+     *
+     * With `commit: false` this is a pure preview — it reads, classifies and
+     * returns the four groups without writing anything. With `commit: true`
+     * it re-runs the exact same classification (the client is never trusted
+     * with the plan) and then performs every write inside one transaction:
+     * if anything fails midway, nothing is saved. Review rows are always
+     * excluded from the commit. Students are never created here.
+     */
+    async bulkChildrenUpload(
+        schoolId: number,
+        rows: BulkChildRow[],
+        studentScope: Record<string, unknown> = {},
+        commit: boolean
+    ) {
+        if (!Array.isArray(rows) || rows.length === 0) {
+            throw new AppError("Upload at least one row", 400);
+        }
+        if (rows.length > 1000) {
+            throw new AppError("Upload at most 1000 rows at a time", 400);
+        }
+
+        // Every student once, keyed by normalised Reg No — each row becomes a map lookup.
+        const students = await prisma.student.findMany({
+            where: { schoolId, ...studentScope },
+            select: { id: true, name: true, surname: true, registrationNumber: true, parentId: true },
+        });
+        const byRegNo = new Map<string, (typeof students)[number]>();
+        for (const s of students) {
+            if (s.registrationNumber) byRegNo.set(normalizeRegNo(s.registrationNumber), s);
+        }
+
+        type Problem = { row: number; parentName: string; phone: string; registrationNumber: string; reason: string };
+        type ChildRef = { id: number; name: string; registrationNumber: string };
+        const review: Problem[] = [];
+        const skippedRows: Problem[] = [];
+
+        // ---- Pass 1: row-level validation, then group by normalised phone ----
+        type CleanRow = {
+            row: number;
+            parentName: string;
+            phone: string;
+            email: string | null;
+            student: (typeof students)[number];
+        };
+        const groups = new Map<string, CleanRow[]>();
+        const regNoFirstRow = new Map<string, number>();
+
+        for (let i = 0; i < rows.length; i++) {
+            const r = rows[i] ?? {};
+            const rowNumber = Number.isFinite(r.row) ? Number(r.row) : i + 1;
+            const parentName = typeof r.parentName === "string" ? r.parentName.trim() : "";
+            const rawPhone = typeof r.phone === "string" ? r.phone.trim() : "";
+            const rawEmail = typeof r.email === "string" ? r.email.trim() : "";
+            const rawRegNo = typeof r.regNo === "string" ? r.regNo.trim() : "";
+            const flag = (reason: string) =>
+                review.push({ row: rowNumber, parentName, phone: rawPhone, registrationNumber: rawRegNo, reason });
+
+            if (!parentName && !rawPhone && !rawRegNo) continue; // a fully empty line
+
+            if (!parentName) { flag("Parent name is required"); continue; }
+            if (!rawRegNo) { flag("Student Reg No is required"); continue; }
+            const phone = normalizeStrictPhone(rawPhone);
+            if (!phone) {
+                flag("Invalid phone number — after normalising it must be 13 digits, e.g. 2348012345678");
+                continue;
+            }
+
+            const regNo = normalizeRegNo(rawRegNo);
+            const student = byRegNo.get(regNo);
+            if (!student) { flag("No student in your school matches this Reg No"); continue; }
+
+            const firstRow = regNoFirstRow.get(regNo);
+            if (firstRow !== undefined) { flag(`Same Reg No as row ${firstRow} of this file`); continue; }
+            regNoFirstRow.set(regNo, rowNumber);
+
+            let email: string | null = null;
+            if (rawEmail) {
+                email = normalizeEmail(rawEmail);
+                if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { flag("Invalid email address"); continue; }
+            }
+
+            const clean: CleanRow = { row: rowNumber, parentName, phone, email, student };
+            const group = groups.get(phone);
+            if (group) group.push(clean);
+            else groups.set(phone, [clean]);
+        }
+
+        // ---- Pass 2: one decision per parent (per phone) ----
+        const newParents: { name: string; phone: string; email: string | null; children: ChildRef[] }[] = [];
+        const existingParents: {
+            id: number; name: string; phone: string | null;
+            alreadyLinked: ChildRef[]; toAdd: ChildRef[];
+        }[] = [];
+        const creates: { index: number; name: string; phone: string; email: string | null; studentIds: number[] }[] = [];
+        const links: { parentId: number; studentIds: number[] }[] = [];
+        const emailsInFile = new Map<string, string>(); // email -> phone that claimed it
+
+        const childRef = (s: (typeof students)[number]): ChildRef => ({
+            id: s.id,
+            name: `${s.name} ${s.surname}`,
+            registrationNumber: s.registrationNumber ?? "",
+        });
+
+        for (const [phone, groupRows] of groups) {
+            let existing: Awaited<ReturnType<typeof findParentByPhone>> = null;
+            try {
+                existing = await findParentByPhone(phone);
+            } catch {
+                for (const r of groupRows) {
+                    review.push({
+                        row: r.row, parentName: r.parentName, phone,
+                        registrationNumber: r.student.registrationNumber ?? "",
+                        reason: "More than one parent account already uses this phone number — resolve that first",
+                    });
+                }
+                continue;
+            }
+
+            // A matching phone with a clearly different name is usually a copying
+            // error, not the same family — never auto-merge it.
+            if (existing && namesConflict(existing.name, groupRows[0].parentName)) {
+                for (const r of groupRows) {
+                    review.push({
+                        row: r.row, parentName: r.parentName, phone,
+                        registrationNumber: r.student.registrationNumber ?? "",
+                        reason: `This phone already belongs to "${existing.name}" — the uploaded name doesn't match. Check for a copying error.`,
+                    });
+                }
+                continue;
+            }
+
+            const toAdd: CleanRow[] = [];
+            for (const r of groupRows) {
+                if (r.student.parentId == null) { toAdd.push(r); continue; }
+                if (existing && r.student.parentId === existing.id) {
+                    // Re-uploading the same file is safe: already linked = nothing to do.
+                    skippedRows.push({
+                        row: r.row, parentName: r.parentName, phone,
+                        registrationNumber: r.student.registrationNumber ?? "",
+                        reason: "Already linked to this parent — nothing to do",
+                    });
+                    continue;
+                }
+                review.push({
+                    row: r.row, parentName: r.parentName, phone,
+                    registrationNumber: r.student.registrationNumber ?? "",
+                    reason: `${r.student.name} ${r.student.surname} is already linked to a different parent's account`,
+                });
+            }
+
+            if (existing) {
+                existingParents.push({
+                    id: existing.id,
+                    // The stored details win: the upload never renames an existing parent.
+                    name: existing.name,
+                    phone: existing.phone,
+                    alreadyLinked: students.filter((s) => s.parentId === existing.id).map(childRef),
+                    toAdd: toAdd.map((r) => childRef(r.student)),
+                });
+                if (toAdd.length > 0) links.push({ parentId: existing.id, studentIds: toAdd.map((r) => r.student.id) });
+                continue;
+            }
+
+            // New parent — but never an orphan account with zero children.
+            if (toAdd.length === 0) continue;
+
+            const email = groupRows.map((r) => r.email).find(Boolean) ?? null;
+            if (email) {
+                const claimedBy = emailsInFile.get(email);
+                const emailParent = claimedBy ? null : await prisma.parent.findUnique({ where: { email } });
+                if (claimedBy || emailParent) {
+                    for (const r of toAdd) {
+                        review.push({
+                            row: r.row, parentName: r.parentName, phone,
+                            registrationNumber: r.student.registrationNumber ?? "",
+                            reason: claimedBy
+                                ? `Another parent in this file (phone ${claimedBy}) uses the same email`
+                                : "Another parent account already uses this email",
+                        });
+                    }
+                    continue;
+                }
+                emailsInFile.set(email, phone);
+            }
+
+            creates.push({
+                index: newParents.length,
+                name: groupRows[0].parentName,
+                phone,
+                email,
+                studentIds: toAdd.map((r) => r.student.id),
+            });
+            newParents.push({
+                name: groupRows[0].parentName,
+                phone,
+                email,
+                children: toAdd.map((r) => childRef(r.student)),
+            });
+        }
+
+        // ---- Commit: every write in one transaction, or none at all ----
+        type CommittedParent = { id: number; name: string; phone: string; email: string | null; password: string; children: ChildRef[] };
+        const committedNew: CommittedParent[] = [];
+        if (commit && (creates.length > 0 || links.length > 0)) {
+            const passwords = creates.map(() => generateReadablePassword());
+            const hashes = await Promise.all(passwords.map((pw) => bcrypt.hash(pw, 10)));
+
+            await prisma.$transaction(async (tx) => {
+                for (let i = 0; i < creates.length; i++) {
+                    const c = creates[i];
+                    const parent = await tx.parent.create({
+                        data: { name: c.name, phone: c.phone, email: c.email, password: hashes[i] },
+                    });
+                    await tx.student.updateMany({ where: { id: { in: c.studentIds } }, data: { parentId: parent.id } });
+                    committedNew.push({ ...newParents[c.index], id: parent.id, password: passwords[i] });
+                }
+                for (const l of links) {
+                    await tx.student.updateMany({ where: { id: { in: l.studentIds } }, data: { parentId: l.parentId } });
+                }
+            });
+        }
+
+        review.sort((a, b) => a.row - b.row);
+        const childrenAdded =
+            newParents.reduce((sum, p) => sum + p.children.length, 0) +
+            existingParents.reduce((sum, p) => sum + p.toAdd.length, 0);
+
+        return {
+            committed: commit,
+            newParents: commit ? committedNew : newParents,
+            existingParents,
+            skipped: skippedRows,
+            review,
+            totals: {
+                rows: rows.length,
+                newParents: newParents.length,
+                existingParentsUpdated: existingParents.filter((p) => p.toAdd.length > 0).length,
+                childrenAdded,
+                skipped: skippedRows.length,
+                review: review.length,
+            },
         };
     }
 
