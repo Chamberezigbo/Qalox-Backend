@@ -5,6 +5,8 @@ const campusScope = require("../../util/campusScope");
 
 interface AdminRequest extends Request {
     schoolId?: number;
+    /** Set by the auth middleware — the signed-in admin, used for audit logging. */
+    user?: { id?: number };
 }
 
 export class AdminParentController {
@@ -62,6 +64,24 @@ export class AdminParentController {
             const { rows } = req.body;
             const data = await this.service.bulkChildrenUpload(req.schoolId, rows, campusScope.studentWhere(req), true);
             return res.status(201).json({ success: true, data });
+        } catch (err) {
+            next(err);
+        }
+    };
+
+    linkChildOverride = async (req: AdminRequest, res: Response, next: NextFunction) => {
+        try {
+            if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+            const { registrationNumber, uploadedName, row } = req.body;
+            const data = await this.service.linkChildOverride(
+                req.schoolId,
+                Number(req.params.id),
+                { registrationNumber, uploadedName, row },
+                campusScope.studentWhere(req),
+                req.user?.id
+            );
+            return res.json({ success: true, data });
         } catch (err) {
             next(err);
         }

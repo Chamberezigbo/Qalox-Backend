@@ -4,6 +4,8 @@ import { Prisma } from "@prisma/client";
 import prisma from "../../util/prisma";
 import { AppError } from "../../util/AppError";
 import { findParentByPhone, normalizeParentPhone } from "../../util/parentPhone";
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const logger = require("../../config/logger");
 
 function generatePassword() {
     // Matches the shape the (previously fake) admin UI already generated —
@@ -480,7 +482,15 @@ export class AdminParentService {
             if (s.registrationNumber) byRegNo.set(normalizeRegNo(s.registrationNumber), s);
         }
 
-        type Problem = { row: number; parentName: string; phone: string; registrationNumber: string; reason: string };
+        type Problem = {
+            row: number; parentName: string; phone: string; registrationNumber: string; reason: string;
+            /** NAME_MISMATCH rows can be resolved one by one with the Link-to-existing-parent override. */
+            code?: "NAME_MISMATCH";
+            studentId?: number;
+            existingParentId?: number;
+            existingParentName?: string;
+            existingParentPhone?: string | null;
+        };
         type ChildRef = { id: number; name: string; registrationNumber: string };
         const review: Problem[] = [];
         const skippedRows: Problem[] = [];
@@ -568,20 +578,34 @@ export class AdminParentService {
             }
 
             // A matching phone with a clearly different name is usually a copying
-            // error, not the same family — never auto-merge it.
-            if (existing && namesConflict(existing.name, groupRows[0].parentName)) {
-                for (const r of groupRows) {
-                    review.push({
-                        row: r.row, parentName: r.parentName, phone,
-                        registrationNumber: r.student.registrationNumber ?? "",
-                        reason: `This phone already belongs to "${existing.name}" — the uploaded name doesn't match. Check for a copying error.`,
-                    });
+            // error, not the same family — never auto-merge it. Checked PER ROW,
+            // not just on the group's first row: a stray row carrying someone
+            // else's phone must be caught even when that phone's real family
+            // also appears, correctly, in the same file.
+            const referenceName = existing ? existing.name : groupRows[0].parentName;
+            const matchedRows: CleanRow[] = [];
+            for (const r of groupRows) {
+                if (!namesConflict(referenceName, r.parentName)) {
+                    matchedRows.push(r);
+                    continue;
                 }
-                continue;
+                review.push({
+                    row: r.row, parentName: r.parentName, phone,
+                    registrationNumber: r.student.registrationNumber ?? "",
+                    studentId: r.student.id,
+                    code: "NAME_MISMATCH",
+                    ...(existing
+                        ? { existingParentId: existing.id, existingParentName: existing.name, existingParentPhone: existing.phone }
+                        : {}),
+                    reason: existing
+                        ? `This phone already belongs to "${existing.name}" — the uploaded name doesn't match. Check for a copying error, or use "Link to existing parent" if they truly share the number.`
+                        : `This phone is used for "${referenceName}" elsewhere in this file — the uploaded name doesn't match. Check for a copying error.`,
+                });
             }
+            if (matchedRows.length === 0) continue;
 
             const toAdd: CleanRow[] = [];
-            for (const r of groupRows) {
+            for (const r of matchedRows) {
                 if (r.student.parentId == null) { toAdd.push(r); continue; }
                 if (existing && r.student.parentId === existing.id) {
                     // Re-uploading the same file is safe: already linked = nothing to do.
@@ -615,7 +639,7 @@ export class AdminParentService {
             // New parent — but never an orphan account with zero children.
             if (toAdd.length === 0) continue;
 
-            const email = groupRows.map((r) => r.email).find(Boolean) ?? null;
+            const email = matchedRows.map((r) => r.email).find(Boolean) ?? null;
             if (email) {
                 const claimedBy = emailsInFile.get(email);
                 const emailParent = claimedBy ? null : await prisma.parent.findUnique({ where: { email } });
@@ -636,13 +660,13 @@ export class AdminParentService {
 
             creates.push({
                 index: newParents.length,
-                name: groupRows[0].parentName,
+                name: matchedRows[0].parentName,
                 phone,
                 email,
                 studentIds: toAdd.map((r) => r.student.id),
             });
             newParents.push({
-                name: groupRows[0].parentName,
+                name: matchedRows[0].parentName,
                 phone,
                 email,
                 children: toAdd.map((r) => childRef(r.student)),
@@ -669,6 +693,20 @@ export class AdminParentService {
                     await tx.student.updateMany({ where: { id: { in: l.studentIds } }, data: { parentId: l.parentId } });
                 }
             });
+
+            // A mismatch against a parent created in THIS commit now has a real
+            // account to point at — attach it, so the per-row override works
+            // without re-uploading the file.
+            const createdByPhone = new Map(committedNew.map((p) => [p.phone, p]));
+            for (const entry of review) {
+                if (entry.code !== "NAME_MISMATCH" || entry.existingParentId !== undefined) continue;
+                const parent = createdByPhone.get(entry.phone);
+                if (parent) {
+                    entry.existingParentId = parent.id;
+                    entry.existingParentName = parent.name;
+                    entry.existingParentPhone = parent.phone;
+                }
+            }
         }
 
         review.sort((a, b) => a.row - b.row);
@@ -690,6 +728,74 @@ export class AdminParentService {
                 skipped: skippedRows.length,
                 review: review.length,
             },
+        };
+    }
+
+    /**
+     * The explicit, per-row override for a phone/name mismatch flagged by the
+     * bulk upload: the admin has confirmed the uploaded person really shares
+     * the existing account's phone, so the child is linked to that account.
+     * The account itself is untouched — name, phone and password all stay.
+     * The uploaded name is kept as the student's guardian name when none is
+     * stored, and every override is written to the server log for audit.
+     * Children claimed by a DIFFERENT parent are still refused here.
+     */
+    async linkChildOverride(
+        schoolId: number,
+        parentId: number,
+        input: { registrationNumber?: string; uploadedName?: string; row?: number },
+        studentScope: Record<string, unknown> = {},
+        adminId?: number
+    ) {
+        const regNo = normalizeRegNo(typeof input.registrationNumber === "string" ? input.registrationNumber.trim() : "");
+        if (!regNo) throw new AppError("Student registration number is required", 400);
+
+        const parent = await prisma.parent.findFirst({
+            where: { id: parentId, children: { some: { schoolId, ...studentScope } } },
+            select: { id: true, name: true, phone: true },
+        });
+        if (!parent) throw new AppError("Parent not found", 404);
+
+        const student = await prisma.student.findFirst({
+            where: { schoolId, registrationNumber: regNo, ...studentScope },
+            select: { id: true, name: true, surname: true, parentId: true, guardianName: true },
+        });
+        if (!student) throw new AppError("No student in your school matches that registration number", 404);
+        if (student.parentId && student.parentId !== parent.id) {
+            throw new AppError(`${student.name} ${student.surname} is already linked to a different parent's account`, 409);
+        }
+
+        const uploadedName = typeof input.uploadedName === "string" ? input.uploadedName.trim() : "";
+        const alreadyLinked = student.parentId === parent.id;
+        if (!alreadyLinked) {
+            await prisma.student.update({
+                where: { id: student.id },
+                data: {
+                    parentId: parent.id,
+                    // Keep the uploaded name on the child rather than losing it —
+                    // but never overwrite a guardian name that is already stored.
+                    ...(uploadedName && !student.guardianName ? { guardianName: uploadedName } : {}),
+                },
+            });
+        }
+
+        logger.info("[PARENT_LINK_OVERRIDE] Admin linked a child over a phone/name mismatch", {
+            adminId: adminId ?? null,
+            schoolId,
+            row: input.row ?? null,
+            registrationNumber: regNo,
+            studentId: student.id,
+            parentId: parent.id,
+            parentName: parent.name,
+            uploadedName: uploadedName || null,
+            at: new Date().toISOString(),
+        });
+
+        return {
+            linked: !alreadyLinked,
+            alreadyLinked,
+            student: { id: student.id, name: `${student.name} ${student.surname}`, registrationNumber: regNo },
+            parent,
         };
     }
 

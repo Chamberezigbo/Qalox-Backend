@@ -6,8 +6,8 @@ jest.mock("../util/prisma", () => {
         student: { updateMany: jest.fn() },
     };
     return {
-        parent: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-        student: { findMany: jest.fn(), updateMany: jest.fn() },
+        parent: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn() },
+        student: { findMany: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
         $transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
         __tx: tx,
     };
@@ -16,14 +16,15 @@ jest.mock("bcryptjs", () => ({
     __esModule: true,
     default: { compare: jest.fn(), hash: jest.fn() },
 }));
+jest.mock("../config/logger", () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 
 import bcrypt from "bcryptjs";
 import prisma from "../util/prisma";
 import { AdminParentService } from "../Services/admin/AdminParentService";
 
 const db = prisma as unknown as {
-    parent: { findMany: jest.Mock; findUnique: jest.Mock; create: jest.Mock };
-    student: { findMany: jest.Mock; updateMany: jest.Mock };
+    parent: { findMany: jest.Mock; findUnique: jest.Mock; findFirst: jest.Mock; create: jest.Mock };
+    student: { findMany: jest.Mock; findFirst: jest.Mock; update: jest.Mock; updateMany: jest.Mock };
     $transaction: jest.Mock;
     __tx: { parent: { create: jest.Mock }; student: { updateMany: jest.Mock } };
 };
@@ -217,6 +218,66 @@ describe("bulkChildrenUpload — review rows", () => {
         expect(result.newParents).toHaveLength(1); // row 2 still goes through
     });
 
+    it("catches a stray row with someone else's phone even when that phone's real family is also in the file", async () => {
+        // The gap the spec suspected: Mrs Bibiana's own rows and Mr Sunday's
+        // stray row share one phone. Her children must link; his must not.
+        db.student.findMany.mockResolvedValue([
+            student(1, "CJWS-0001-STD"),
+            student(2, "CJWS-9255-STD"),
+        ]);
+        existingParent(9, "Mrs Michael Chinony Bibiana", "2348104338383");
+
+        const result = await service.bulkChildrenUpload(
+            SCHOOL,
+            [
+                { row: 2, parentName: "Mrs Michael Chinony Bibiana", phone: "08104338383", regNo: "CJWS-0001-STD" },
+                { row: 27, parentName: "Mr Sunday", phone: "08104338383", regNo: "CJWS-9255-STD" },
+            ],
+            {},
+            true,
+        );
+
+        // Her child linked; his row flagged with everything the override button needs.
+        expect(db.__tx.student.updateMany).toHaveBeenCalledWith({
+            where: { id: { in: [1] } },
+            data: { parentId: 9 },
+        });
+        expect(result.review).toHaveLength(1);
+        expect(result.review[0]).toMatchObject({
+            row: 27,
+            code: "NAME_MISMATCH",
+            studentId: 2,
+            existingParentId: 9,
+            existingParentName: "Mrs Michael Chinony Bibiana",
+            existingParentPhone: "2348104338383",
+        });
+    });
+
+    it("attaches the parent created in the same commit to a within-file mismatch, so the override works at once", async () => {
+        db.student.findMany.mockResolvedValue([
+            student(1, "CJWS-0001-STD"),
+            student(2, "CJWS-0002-STD"),
+        ]);
+        db.__tx.parent.create.mockResolvedValue({ id: 70 });
+
+        const result = await service.bulkChildrenUpload(
+            SCHOOL,
+            [
+                { row: 2, parentName: "Mrs New", phone: "08033770775", regNo: "CJWS-0001-STD" },
+                { row: 3, parentName: "Mr Different", phone: "08033770775", regNo: "CJWS-0002-STD" },
+            ],
+            {},
+            true,
+        );
+
+        expect(result.review[0]).toMatchObject({ row: 3, code: "NAME_MISMATCH", existingParentId: 70 });
+        // Only the matching row's child was linked.
+        expect(db.__tx.student.updateMany).toHaveBeenCalledWith({
+            where: { id: { in: [1] } },
+            data: { parentId: 70 },
+        });
+    });
+
     it("flags a child already linked to a different parent instead of re-linking (one parent per student by default)", async () => {
         db.student.findMany.mockResolvedValue([student(1, "CJWS-0001-STD", { parentId: 44 })]);
 
@@ -229,5 +290,65 @@ describe("bulkChildrenUpload — review rows", () => {
 
         expect(result.review[0].reason).toContain("different parent's account");
         expect(db.$transaction).not.toHaveBeenCalled();
+    });
+});
+
+describe("linkChildOverride — the explicit admin override", () => {
+    const parentRow = { id: 9, name: "Mrs Michael Chinony Bibiana", phone: "2348104338383" };
+
+    it("links the child to the existing account, keeps the uploaded name, and never touches the parent record", async () => {
+        db.parent.findFirst.mockResolvedValue(parentRow);
+        db.student.findFirst.mockResolvedValue({
+            id: 2, name: "Child2", surname: "Test", parentId: null, guardianName: null,
+        });
+
+        const result = await service.linkChildOverride(
+            SCHOOL, 9,
+            { registrationNumber: "cjws-9255- std", uploadedName: "Mr Sunday", row: 27 },
+            {}, 42,
+        );
+
+        expect(db.student.update).toHaveBeenCalledWith({
+            where: { id: 2 },
+            data: { parentId: 9, guardianName: "Mr Sunday" },
+        });
+        expect(result).toMatchObject({ linked: true, alreadyLinked: false });
+        expect(result.student.registrationNumber).toBe("CJWS-9255-STD");
+        expect(result.parent.name).toBe("Mrs Michael Chinony Bibiana");
+    });
+
+    it("never overwrites a guardian name that is already stored", async () => {
+        db.parent.findFirst.mockResolvedValue(parentRow);
+        db.student.findFirst.mockResolvedValue({
+            id: 2, name: "Child2", surname: "Test", parentId: null, guardianName: "Mrs Original",
+        });
+
+        await service.linkChildOverride(SCHOOL, 9, { registrationNumber: "CJWS-9255-STD", uploadedName: "Mr Sunday" }, {}, 42);
+
+        expect(db.student.update).toHaveBeenCalledWith({ where: { id: 2 }, data: { parentId: 9 } });
+    });
+
+    it("is idempotent when the child is already linked to this parent", async () => {
+        db.parent.findFirst.mockResolvedValue(parentRow);
+        db.student.findFirst.mockResolvedValue({
+            id: 2, name: "Child2", surname: "Test", parentId: 9, guardianName: null,
+        });
+
+        const result = await service.linkChildOverride(SCHOOL, 9, { registrationNumber: "CJWS-9255-STD" }, {}, 42);
+
+        expect(db.student.update).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ linked: false, alreadyLinked: true });
+    });
+
+    it("still refuses a child that belongs to a DIFFERENT parent — the override is only for name mismatches", async () => {
+        db.parent.findFirst.mockResolvedValue(parentRow);
+        db.student.findFirst.mockResolvedValue({
+            id: 2, name: "Child2", surname: "Test", parentId: 44, guardianName: null,
+        });
+
+        await expect(
+            service.linkChildOverride(SCHOOL, 9, { registrationNumber: "CJWS-9255-STD" }, {}, 42),
+        ).rejects.toThrow("different parent");
+        expect(db.student.update).not.toHaveBeenCalled();
     });
 });
