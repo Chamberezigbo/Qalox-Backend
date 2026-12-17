@@ -352,6 +352,8 @@ export class ParentService {
         }
 
         const hashed = await bcrypt.hash(newPassword, 10);
-        await prisma.parent.update({ where: { id: parentId }, data: { password: hashed } });
+        // The parent chose their own password — the school-issued one no longer
+        // applies, so stop showing it to admins.
+        await prisma.parent.update({ where: { id: parentId }, data: { password: hashed, generatedPassword: null } });
     }
 }

@@ -149,7 +149,14 @@ describe("bulkChildrenUpload — new parents", () => {
 
         expect(db.__tx.parent.create).toHaveBeenCalledTimes(1);
         expect(db.__tx.parent.create).toHaveBeenCalledWith({
-            data: { name: "Mr & Mrs Onyechesi", phone: "2348033770775", email: null, password: "hashed-pw" },
+            data: {
+                name: "Mr & Mrs Onyechesi",
+                phone: "2348033770775",
+                email: null,
+                password: "hashed-pw",
+                // Kept readable for the admin until the parent changes it.
+                generatedPassword: expect.stringMatching(/^Qalox-/),
+            },
         });
         expect(db.__tx.student.updateMany).toHaveBeenCalledWith({
             where: { id: { in: [1, 2, 3] } },

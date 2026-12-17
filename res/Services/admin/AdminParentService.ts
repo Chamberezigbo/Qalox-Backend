@@ -240,7 +240,7 @@ export class AdminParentService {
             const hashed = await bcrypt.hash(rawPassword, 10);
             try {
                 parent = await prisma.parent.create({
-                    data: { name: name.trim(), email: normalizedEmail, phone: normalizedPhone, password: hashed },
+                    data: { name: name.trim(), email: normalizedEmail, phone: normalizedPhone, password: hashed, generatedPassword: rawPassword },
                 });
             } catch (error) {
                 if (normalizedEmail && isUniqueViolationOn(error, "email")) {
@@ -409,7 +409,7 @@ export class AdminParentService {
                 let parent;
                 try {
                     parent = await prisma.parent.create({
-                        data: { name, email: normalizedEmail, phone: normalizedPhone, password: hashed },
+                        data: { name, email: normalizedEmail, phone: normalizedPhone, password: hashed, generatedPassword: rawPassword },
                     });
                 } catch (error) {
                     if (isUniqueViolationOn(error, "email")) {
@@ -684,7 +684,7 @@ export class AdminParentService {
                 for (let i = 0; i < creates.length; i++) {
                     const c = creates[i];
                     const parent = await tx.parent.create({
-                        data: { name: c.name, phone: c.phone, email: c.email, password: hashes[i] },
+                        data: { name: c.name, phone: c.phone, email: c.email, password: hashes[i], generatedPassword: passwords[i] },
                     });
                     await tx.student.updateMany({ where: { id: { in: c.studentIds } }, data: { parentId: parent.id } });
                     committedNew.push({ ...newParents[c.index], id: parent.id, password: passwords[i] });
@@ -888,7 +888,7 @@ export class AdminParentService {
 
         const rawPassword = generatePassword();
         const hashed = await bcrypt.hash(rawPassword, 10);
-        await prisma.parent.update({ where: { id: parent.id }, data: { password: hashed } });
+        await prisma.parent.update({ where: { id: parent.id }, data: { password: hashed, generatedPassword: rawPassword } });
 
         return { id: parent.id, password: rawPassword };
     }
@@ -936,6 +936,7 @@ export class AdminParentService {
             name: string;
             email: string | null;
             phone: string | null;
+            generatedPassword: string | null;
             createdAt: Date;
             children: { id: number; name: string; surname: string; registrationNumber: string }[];
         }) => ({
@@ -943,6 +944,8 @@ export class AdminParentService {
             name: p.name,
             email: p.email,
             phone: p.phone,
+            // The school-issued password — null once the parent set their own.
+            generatedPassword: p.generatedPassword,
             createdAt: p.createdAt,
             children: p.children.map((c) => ({ id: c.id, name: `${c.name} ${c.surname}`, registrationNumber: c.registrationNumber })),
         });

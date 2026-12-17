@@ -66,7 +66,13 @@ describe("AdminParentService.bulkCreateParents", () => {
         expect(result.created[0].password).toMatch(/^Qalox@/);
         expect(hash).toHaveBeenCalledWith(result.created[0].password, 10);
         expect(db.parent.create).toHaveBeenCalledWith({
-            data: { name: "Mrs A", email: null, phone: "2348012345678", password: "hashed-pw" },
+            data: {
+                name: "Mrs A",
+                email: null,
+                phone: "2348012345678",
+                password: "hashed-pw",
+                generatedPassword: expect.stringMatching(/^Qalox@/),
+            },
         });
         expect(result.created[0].children.map((c) => c.id)).toEqual([1, 2]);
         expect(db.student.update).toHaveBeenCalledTimes(2);
