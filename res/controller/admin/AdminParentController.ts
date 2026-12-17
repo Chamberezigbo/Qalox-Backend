@@ -85,7 +85,12 @@ export class AdminParentController {
         try {
             if (!req.schoolId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
-            const data = await this.service.list(req.schoolId, campusScope.studentWhere(req));
+            const { page, pageSize, search } = req.query;
+            const data = await this.service.list(req.schoolId, campusScope.studentWhere(req), {
+                page: page !== undefined ? Number(page) : undefined,
+                pageSize: pageSize !== undefined ? Number(pageSize) : undefined,
+                search: typeof search === "string" ? search : undefined,
+            });
             return res.json({ success: true, data });
         } catch (err) {
             next(err);

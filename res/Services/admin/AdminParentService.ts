@@ -472,25 +472,90 @@ export class AdminParentService {
     }
 
     /** Every parent with at least one child in this school. */
-    async list(schoolId: number, studentScope: Record<string, unknown> = {}) {
-        const parents = await prisma.parent.findMany({
-            where: { children: { some: { schoolId, ...studentScope } } },
-            include: {
-                children: {
-                    where: { schoolId, ...studentScope },
-                    select: { id: true, name: true, surname: true, registrationNumber: true },
-                },
-            },
-            orderBy: { createdAt: "desc" },
-        });
+    async list(
+        schoolId: number,
+        studentScope: Record<string, unknown> = {},
+        opts: { page?: number; pageSize?: number; search?: string } = {},
+    ) {
+        const childScope = { schoolId, ...studentScope };
+        const baseWhere = { children: { some: childScope } };
+        const search = (opts.search ?? "").trim();
+        const where = search
+            ? {
+                  ...baseWhere,
+                  OR: [
+                      { name: { contains: search } },
+                      { phone: { contains: search } },
+                      { email: { contains: search } },
+                      {
+                          children: {
+                              some: {
+                                  ...childScope,
+                                  OR: [
+                                      { name: { contains: search } },
+                                      { surname: { contains: search } },
+                                      { registrationNumber: { contains: search } },
+                                  ],
+                              },
+                          },
+                      },
+                  ],
+              }
+            : baseWhere;
 
-        return parents.map((p) => ({
+        const include = {
+            children: {
+                where: childScope,
+                select: { id: true, name: true, surname: true, registrationNumber: true },
+            },
+        };
+        const toRow = (p: {
+            id: number;
+            name: string;
+            email: string | null;
+            phone: string | null;
+            createdAt: Date;
+            children: { id: number; name: string; surname: string; registrationNumber: string }[];
+        }) => ({
             id: p.id,
             name: p.name,
             email: p.email,
             phone: p.phone,
             createdAt: p.createdAt,
             children: p.children.map((c) => ({ id: c.id, name: `${c.name} ${c.surname}`, registrationNumber: c.registrationNumber })),
-        }));
+        });
+
+        // No page param: the whole list in one array, exactly as before —
+        // older portal builds and the PDF export both rely on this shape.
+        if (opts.page === undefined) {
+            const parents = await prisma.parent.findMany({ where, include, orderBy: { createdAt: "desc" } });
+            return parents.map(toRow);
+        }
+
+        const page = Math.max(1, Math.floor(Number(opts.page)) || 1);
+        const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts.pageSize)) || 20));
+
+        const [parents, total, totalParents, smsReady, childrenLinked] = await Promise.all([
+            prisma.parent.findMany({
+                where,
+                include,
+                orderBy: { createdAt: "desc" },
+                skip: (page - 1) * pageSize,
+                take: pageSize,
+            }),
+            prisma.parent.count({ where }),
+            prisma.parent.count({ where: baseWhere }),
+            // The stat cards describe the whole school, so they ignore the search.
+            prisma.parent.count({ where: { ...baseWhere, phone: { not: null } } }),
+            prisma.student.count({ where: { ...childScope, parentId: { not: null } } }),
+        ]);
+
+        return {
+            parents: parents.map(toRow),
+            total,
+            page,
+            pageSize,
+            stats: { totalParents, smsReady, childrenLinked },
+        };
     }
 }
