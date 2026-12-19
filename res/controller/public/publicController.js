@@ -261,6 +261,15 @@ const auditActor = (req) => ({
  * deliberately tiny: only the name and logo of active schools that have a
  * logo — nothing else about a school ever leaves here.
  */
+
+// Test/demo tenants that must never appear on public marketing surfaces.
+// Matched on a normalised name (case, curly vs straight apostrophes, extra
+// whitespace) so a cosmetic rename in the DB doesn't quietly re-add one.
+const SHOWCASE_EXCLUDED_SCHOOLS = ["daniel's college"];
+
+const normaliseSchoolName = (name) =>
+  String(name).trim().toLowerCase().replace(/[’‘]/g, "'").replace(/\s+/g, " ");
+
 exports.getSchoolShowcase = async (req, res, next) => {
   try {
     const schools = await prisma.school.findMany({
@@ -270,12 +279,16 @@ exports.getSchoolShowcase = async (req, res, next) => {
       take: 24,
     });
 
+    const publicSchools = schools.filter(
+      (school) => !SHOWCASE_EXCLUDED_SCHOOLS.includes(normaliseSchoolName(school.name))
+    );
+
     // logoUrl is stored as an `r2:<key>` reference into the private bucket,
     // which no browser can load. Resolve each through schoolMediaUrl (presigned
     // GET URL, or the legacy local/CDN forms) and drop any school whose logo
     // fails to resolve rather than shipping a broken <img>.
     const resolved = await Promise.all(
-      schools.map(async (school) => ({
+      publicSchools.map(async (school) => ({
         name: school.name.trim(),
         logoUrl: await schoolMediaUrl(school.logoUrl),
       }))
