@@ -269,9 +269,24 @@ exports.getSchoolShowcase = async (req, res, next) => {
       orderBy: { createdAt: "asc" },
       take: 24,
     });
-    // Public and identical for everyone — let browsers/CDNs hold it for an hour.
-    res.set("Cache-Control", "public, max-age=3600");
-    return res.json({ success: true, data: schools });
+
+    // logoUrl is stored as an `r2:<key>` reference into the private bucket,
+    // which no browser can load. Resolve each through schoolMediaUrl (presigned
+    // GET URL, or the legacy local/CDN forms) and drop any school whose logo
+    // fails to resolve rather than shipping a broken <img>.
+    const resolved = await Promise.all(
+      schools.map(async (school) => ({
+        name: school.name.trim(),
+        logoUrl: await schoolMediaUrl(school.logoUrl),
+      }))
+    );
+    const data = resolved.filter((school) => school.logoUrl);
+
+    // Must stay shorter than the presigned URLs' lifetime
+    // (R2_PRESIGNED_URL_EXPIRY_SECONDS, default 3600s) — a response cached for
+    // the full hour would hand out links that expire as they're used.
+    res.set("Cache-Control", "public, max-age=600");
+    return res.json({ success: true, data });
   } catch (err) {
     next(err);
   }
