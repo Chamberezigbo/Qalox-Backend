@@ -256,6 +256,27 @@ const auditActor = (req) => ({
 // GET /api/public/schools
 // Paginated schools for the Super Admin Portal (service-authenticated).
 // Supports ?search=, ?status=active|suspended and ?from=/?to= (YYYY-MM-DD).
+/**
+ * The landing page's "Trusted by schools" strip. Deliberately no auth and
+ * deliberately tiny: only the name and logo of active schools that have a
+ * logo — nothing else about a school ever leaves here.
+ */
+exports.getSchoolShowcase = async (req, res, next) => {
+  try {
+    const schools = await prisma.school.findMany({
+      where: { isSuspended: false, logoUrl: { not: null } },
+      select: { name: true, logoUrl: true },
+      orderBy: { createdAt: "asc" },
+      take: 24,
+    });
+    // Public and identical for everyone — let browsers/CDNs hold it for an hour.
+    res.set("Cache-Control", "public, max-age=3600");
+    return res.json({ success: true, data: schools });
+  } catch (err) {
+    next(err);
+  }
+};
+
 exports.getSchoolsPublic = async (req, res, next) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
