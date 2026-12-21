@@ -398,7 +398,17 @@ exports.getSchoolsPublic = async (req, res, next) => {
           stampUrl: true,
           isSuspended: true,
           createdAt: true,
-          _count: { select: { campuses: true } },
+          // Students are filtered to active: withdrawn and graduated students
+          // keep their records but are no longer in the school, so they would
+          // inflate the headline count the Super Admin sees. Staff has no such
+          // status column, so every staff row counts.
+          _count: {
+            select: {
+              campuses: true,
+              Student: { where: { status: "active" } },
+              Staff: true,
+            },
+          },
           admins: {
             where: { role: { in: HEAD_ADMIN_ROLES } },
             select: { name: true, email: true },
@@ -420,6 +430,8 @@ exports.getSchoolsPublic = async (req, res, next) => {
       schoolRows.map(async (school) => ({
         ...(await serialiseSchool(school)),
         campusCount: school._count.campuses, // list-only field
+        totalStudents: school._count.Student,
+        totalStaff: school._count.Staff,
       }))
     );
 
@@ -511,6 +523,13 @@ exports.getSchoolById = async (req, res, next) => {
     const school = await schoolService.getSchoolWithCampuses(schoolId);
     logger.info(`[GET_SCHOOL] Successfully retrieved school`, { schoolId, campuses: school.campuses?.length || 0 });
 
+    // Headcounts for the Super Admin portal, same rule as the list endpoint:
+    // active students only (withdrawn/graduated keep records), every staff row.
+    const [totalStudents, totalStaff] = await Promise.all([
+      prisma.student.count({ where: { schoolId, status: "active" } }),
+      prisma.staff.count({ where: { schoolId } }),
+    ]);
+
     res.status(200).json({
       success: true,
       data: {
@@ -534,6 +553,8 @@ exports.getSchoolById = async (req, res, next) => {
         smsQuotaPerTerm: await getSmsQuotaForSchool(schoolId), // effective, plan-derived unless overridden
         smsUsedThisTerm: school.smsUsedThisTerm,
         billingPlanId: school.billingPlanId,
+        totalStudents,
+        totalStaff,
         campusCount: school.campuses.length,
         campuses: school.campuses,
       },
