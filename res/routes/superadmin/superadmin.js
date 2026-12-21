@@ -52,6 +52,10 @@ const {
   getCommunicationRecipients,
 } = require("../../controller/superadmin/CommunicationsController");
 const {
+  getParentContacts,
+  getParentContactPhoneNumbers,
+} = require("../../controller/superadmin/ParentContactsController");
+const {
   getSystemNotifications,
   sendSystemNotification,
   cancelSystemNotification,
@@ -216,6 +220,12 @@ router.delete("/billing/coupons/:id", authenticateSuperAdminJWT, deleteCoupon);
 router.get("/communications", authenticateSuperAdminJWT, getCommunications);
 router.get("/communications/recipients", authenticateSuperAdminJWT, getCommunicationRecipients);
 router.post("/communications", authenticateSuperAdminJWT, sendCommunication);
+
+// ============================================
+// PARENT CONTACTS (cross-school outreach directory)
+// ============================================
+router.get("/parent-contacts", authenticateSuperAdminJWT, getParentContacts);
+router.get("/parent-contacts/phone-numbers", authenticateSuperAdminJWT, getParentContactPhoneNumbers);
 
 // ============================================
 // SYSTEM NOTIFICATIONS
