@@ -11,6 +11,9 @@ const HEAD_ADMIN_ROLES = ["school_admin", "super_admin"];
 // Platform broadcasts speak as the brand, not as any one school, and the
 // BulkSMSNigeria sender-id limit is 11 characters.
 const PLATFORM_SMS_SENDER = "Qalox";
+// Only messages nobody has received yet. "sent" and "partial" rows are a
+// record of what recipients actually got, so their text must stay as it was.
+const EDITABLE_STATUSES = ["pending", "failed"];
 
 // One deliverable phone per school: the school's own contact number first,
 // its head admin's as fallback — deduped, because sister schools can share
@@ -338,6 +341,93 @@ exports.sendCommunication = async (req, res, next) => {
     });
   } catch (err) {
     logger.error("[COMMUNICATIONS] Failed to send communication", { error: err.message });
+    next(err);
+  }
+};
+
+/**
+ * PATCH /api/communications/:id
+ * Edits a message that has not reached anyone yet (pending or failed): its
+ * channel, subject, text and audience. Nothing is dispatched here — the row
+ * goes back to "pending" and is sent by the retry endpoint. Fields left out of
+ * the body keep their stored value.
+ */
+exports.updateCommunication = async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ success: false, message: "Invalid communication id" });
+    }
+
+    const comm = await prisma.platformCommunication.findUnique({ where: { id } });
+    if (!comm) {
+      return res.status(404).json({ success: false, message: "Communication not found" });
+    }
+    if (!EDITABLE_STATUSES.includes(comm.status)) {
+      return res.status(409).json({
+        success: false,
+        message: "This message has already been delivered, so it can no longer be edited. Compose a new one instead.",
+      });
+    }
+
+    const body = req.body || {};
+    const type = body.type !== undefined ? body.type : comm.type;
+    const message = body.message !== undefined ? String(body.message).trim() : comm.message;
+    const recipientTarget =
+      body.recipientTarget !== undefined ? normalizeRecipientTarget(body.recipientTarget) : comm.recipientTarget;
+    // SMS has no subject line, so switching a row to SMS clears it.
+    const subject =
+      type === "email"
+        ? (body.subject !== undefined ? String(body.subject || "").trim() : comm.subject) || null
+        : null;
+
+    if (!["email", "sms"].includes(type)) {
+      return res.status(400).json({ success: false, message: "type must be 'email' or 'sms'" });
+    }
+    if (!message) {
+      return res.status(400).json({ success: false, message: "message cannot be empty" });
+    }
+    if (!recipientTarget) {
+      return res.status(400).json({ success: false, message: "recipientTarget is required" });
+    }
+    if (recipientTarget === "region") {
+      return res.status(400).json({
+        success: false,
+        message: "A region audience cannot be saved on an existing message — the chosen region is not stored. Pick another audience, or compose a new region message.",
+      });
+    }
+
+    // Resolving the audience both validates the target and refreshes the
+    // recipient count shown in the history table.
+    let recipients;
+    try {
+      recipients = await resolveDispatchRecipients(recipientTarget);
+    } catch (targetErr) {
+      return res.status(400).json({ success: false, message: targetErr.message || "Unable to resolve recipient target" });
+    }
+
+    const updated = await prisma.platformCommunication.update({
+      where: { id },
+      data: {
+        type,
+        subject,
+        message,
+        recipientTarget,
+        recipientCount: type === "email" ? recipients.emailRecipients.length : recipients.smsRecipients.length,
+        // An edited message is a fresh, unsent one — the old failure no longer describes it.
+        status: "pending",
+      },
+    });
+
+    logger.info("[COMMUNICATIONS] Communication edited", { id, type, recipientTarget });
+
+    res.json({
+      success: true,
+      message: "Message updated. Use Retry to send it.",
+      data: serialiseCommunication(updated),
+    });
+  } catch (err) {
+    logger.error("[COMMUNICATIONS] Failed to update communication", { error: err.message });
     next(err);
   }
 };
