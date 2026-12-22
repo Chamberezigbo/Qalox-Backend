@@ -21,6 +21,21 @@ describe('superadmin contract fixes', () => {
     expect(Array.isArray(filter.OR)).toBe(true);
   });
 
+  test('a hand-picked audience resolves to exactly the chosen schools, whatever shape the ids arrive in', () => {
+    // JSON body array (with a duplicate and a numeric string)
+    expect(resolveRecipientTargetFilter('specific_schools', undefined, [5, '43', 5])).toEqual({ id: { in: [5, 43] } });
+    // The JSON text stored on the row, replayed by a retry
+    expect(resolveRecipientTargetFilter('specific_schools', undefined, '[47,44]')).toEqual({ id: { in: [47, 44] } });
+    // A query string
+    expect(resolveRecipientTargetFilter('specific_schools', undefined, '5,43')).toEqual({ id: { in: [5, 43] } });
+  });
+
+  test('a hand-picked audience with no schools is rejected instead of widening to everyone', () => {
+    expect(() => resolveRecipientTargetFilter('specific_schools', undefined, [])).toThrow();
+    expect(() => resolveRecipientTargetFilter('specific_schools')).toThrow();
+    expect(() => resolveRecipientTargetFilter('specific_schools', undefined, 'abc,-3,0')).toThrow();
+  });
+
   test('head admin roles used by stats and admin listings are aligned', () => {
     expect(HEAD_ADMIN_ROLES).toEqual(['school_admin', 'super_admin']);
   });

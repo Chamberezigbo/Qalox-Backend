@@ -27,10 +27,40 @@ const smsRecipientsOf = (schools) => {
 
 const normalizeRecipientTarget = (value) => (typeof value === "string" ? value.trim() : "");
 
-const resolveRecipientTargetFilter = (recipientTarget, regionFilter) => {
+// The audience name for a hand-picked list of schools; the ids themselves
+// travel (and are stored) separately, in targetSchoolIds.
+const SPECIFIC_SCHOOLS = "specific_schools";
+
+// School ids arrive in three shapes — a JSON body array, the JSON text stored
+// on the row, or "5,43,47" in a query string. All become unique positive ints.
+const parseSchoolIds = (value) => {
+  if (value == null || value === "") return [];
+  let list = value;
+  if (typeof value === "string") {
+    try {
+      list = JSON.parse(value);
+    } catch {
+      list = value.split(",");
+    }
+  }
+  if (!Array.isArray(list)) list = [list];
+  return [...new Set(list.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+};
+
+const resolveRecipientTargetFilter = (recipientTarget, regionFilter, schoolIds) => {
   const target = normalizeRecipientTarget(recipientTarget);
   if (!target) {
     throw new Error("recipientTarget is required");
+  }
+
+  if (target === SPECIFIC_SCHOOLS) {
+    const ids = parseSchoolIds(schoolIds);
+    if (ids.length === 0) {
+      throw new Error("Select at least one school for a specific_schools audience");
+    }
+    // No suspension filter: the admin ticked these schools by hand, possibly
+    // from the "suspended" audience, so each one must stay reachable.
+    return { id: { in: ids } };
   }
 
   if (["all", "active"].includes(target)) {
@@ -91,15 +121,17 @@ const resolveRecipientTargetFilter = (recipientTarget, regionFilter) => {
   throw new Error(`Unsupported recipientTarget: ${recipientTarget}`);
 };
 
-const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter) => {
-  const where = resolveRecipientTargetFilter(recipientTarget, regionFilter);
+const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter, schoolIds) => {
+  const where = resolveRecipientTargetFilter(recipientTarget, regionFilter, schoolIds);
 
   return prisma.school.findMany({
     where,
+    orderBy: { name: "asc" },
     select: {
       id: true,
       email: true,
       name: true,
+      isSuspended: true,
       phoneNumber: true,
       admins: {
         where: { role: { in: HEAD_ADMIN_ROLES } },
@@ -113,7 +145,7 @@ const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter) => {
 
 // Resolve the concrete inboxes/phones behind a recipientTarget. "marketer:N"
 // names one admin account; every other target resolves to a set of schools.
-const resolveDispatchRecipients = async (recipientTarget, regionFilter) => {
+const resolveDispatchRecipients = async (recipientTarget, regionFilter, schoolIds) => {
   const target = normalizeRecipientTarget(recipientTarget);
 
   if (target.startsWith("marketer:")) {
@@ -131,20 +163,32 @@ const resolveDispatchRecipients = async (recipientTarget, regionFilter) => {
     return {
       emailRecipients: marketer.email ? [marketer.email] : [],
       smsRecipients: [toInternationalFormat(marketer.phone)].filter(Boolean),
+      schools: [],
     };
   }
 
-  const schools = await getSchoolsForRecipientTarget(target, regionFilter);
+  const schools = await getSchoolsForRecipientTarget(target, regionFilter, schoolIds);
   return {
     emailRecipients: schools.map((s) => s.email).filter(Boolean),
     smsRecipients: smsRecipientsOf(schools),
+    schools,
   };
 };
 
+// What the compose screen needs to list one school of an audience: who it is
+// and which channels can actually reach it. Phone numbers stay on the server.
+const audienceEntry = (s) => ({
+  id: s.id,
+  name: s.name,
+  email: s.email || null,
+  hasPhone: Boolean(toInternationalFormat(s.phoneNumber || s.admins?.[0]?.phone)),
+  isSuspended: s.isSuspended,
+});
+
 // One dispatch path for both the first send and a retry, so the two can never
 // drift apart in how they resolve recipients or report failure.
-const dispatchCommunication = async ({ type, subject, message, recipientTarget, regionFilter }) => {
-  const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter);
+const dispatchCommunication = async ({ type, subject, message, recipientTarget, regionFilter, schoolIds }) => {
+  const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter, schoolIds);
   const recipientCount = type === "email" ? emailRecipients.length : smsRecipients.length;
 
   let status = "pending";
@@ -220,6 +264,8 @@ const serialiseCommunication = (c) => ({
   message: c.message,
   recipientCount: c.recipientCount,
   recipientTarget: c.recipientTarget,
+  // The hand-picked schools, when the audience is specific_schools; else null.
+  targetSchoolIds: c.recipientTarget === SPECIFIC_SCHOOLS ? parseSchoolIds(c.targetSchoolIds) : null,
   sentAt: c.sentAt,
   status: c.status,
 });
@@ -252,16 +298,7 @@ exports.getCommunications = async (req, res, next) => {
       prisma.platformCommunication.count({ where }),
     ]);
 
-    const data = rows.map((c) => ({
-      id: c.id,
-      type: c.type,
-      subject: c.subject,
-      message: c.message,
-      recipientCount: c.recipientCount,
-      recipientTarget: c.recipientTarget,
-      sentAt: c.sentAt,
-      status: c.status,
-    }));
+    const data = rows.map(serialiseCommunication);
 
     res.json({ success: true, data: { data, total, page, limit, totalPages: Math.ceil(total / limit) } });
   } catch (err) {
@@ -270,9 +307,15 @@ exports.getCommunications = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/communications/recipients
+ * Who an audience resolves to right now: the reachable count for the chosen
+ * channel, plus the schools themselves so the compose screen can list them
+ * and let the admin untick some before sending.
+ */
 exports.getCommunicationRecipients = async (req, res, next) => {
   try {
-    const { recipientTarget, regionFilter, type = "email" } = req.query;
+    const { recipientTarget, regionFilter, targetSchoolIds, type = "email" } = req.query;
 
     if (!recipientTarget) {
       return res.status(400).json({ success: false, message: "recipientTarget is required" });
@@ -284,10 +327,23 @@ exports.getCommunicationRecipients = async (req, res, next) => {
 
     // Count only reachable recipients, so the compose screen's figure matches
     // what a send can actually deliver to.
-    const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter);
+    const { emailRecipients, smsRecipients, schools } = await resolveDispatchRecipients(
+      recipientTarget,
+      regionFilter,
+      targetSchoolIds
+    );
     const count = type === "email" ? emailRecipients.length : smsRecipients.length;
 
-    res.json({ success: true, data: { count, recipientTarget, regionFilter: regionFilter || null, type } });
+    res.json({
+      success: true,
+      data: {
+        count,
+        recipientTarget,
+        regionFilter: regionFilter || null,
+        type,
+        schools: schools.map(audienceEntry),
+      },
+    });
   } catch (err) {
     logger.error("[COMMUNICATIONS] Failed to resolve recipients", { error: err.message });
     res.status(400).json({ success: false, message: err.message || "Unable to resolve recipient target" });
@@ -315,7 +371,15 @@ exports.sendCommunication = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "type must be 'email' or 'sms'" });
     }
 
-    const outcome = await dispatchCommunication({ type, subject, message, recipientTarget, regionFilter });
+    // A hand-picked audience: the ids are stored on the row so a later retry
+    // reaches exactly the schools that were ticked, not the whole audience.
+    const isSpecificSchools = normalizeRecipientTarget(recipientTarget) === SPECIFIC_SCHOOLS;
+    const schoolIds = isSpecificSchools ? parseSchoolIds(req.body.targetSchoolIds) : [];
+    if (isSpecificSchools && schoolIds.length === 0) {
+      return res.status(400).json({ success: false, message: "Select at least one school to send to." });
+    }
+
+    const outcome = await dispatchCommunication({ type, subject, message, recipientTarget, regionFilter, schoolIds });
 
     const communication = await prisma.platformCommunication.create({
       data: {
@@ -323,6 +387,7 @@ exports.sendCommunication = async (req, res, next) => {
         subject: subject || null,
         message,
         recipientTarget,
+        targetSchoolIds: isSpecificSchools ? JSON.stringify(schoolIds) : null,
         recipientCount: outcome.recipientCount,
         status: outcome.status,
         sentAt: outcome.sentAt,
@@ -397,11 +462,21 @@ exports.updateCommunication = async (req, res, next) => {
       });
     }
 
+    // A hand-picked list: take the new one if the body sends it, else keep the
+    // stored one. Any other audience has no list, so the column is cleared.
+    const isSpecificSchools = recipientTarget === SPECIFIC_SCHOOLS;
+    const schoolIds = isSpecificSchools
+      ? parseSchoolIds(body.targetSchoolIds !== undefined ? body.targetSchoolIds : comm.targetSchoolIds)
+      : [];
+    if (isSpecificSchools && schoolIds.length === 0) {
+      return res.status(400).json({ success: false, message: "Select at least one school to send to." });
+    }
+
     // Resolving the audience both validates the target and refreshes the
     // recipient count shown in the history table.
     let recipients;
     try {
-      recipients = await resolveDispatchRecipients(recipientTarget);
+      recipients = await resolveDispatchRecipients(recipientTarget, undefined, schoolIds);
     } catch (targetErr) {
       return res.status(400).json({ success: false, message: targetErr.message || "Unable to resolve recipient target" });
     }
@@ -413,6 +488,7 @@ exports.updateCommunication = async (req, res, next) => {
         subject,
         message,
         recipientTarget,
+        targetSchoolIds: isSpecificSchools ? JSON.stringify(schoolIds) : null,
         recipientCount: type === "email" ? recipients.emailRecipients.length : recipients.smsRecipients.length,
         // An edited message is a fresh, unsent one — the old failure no longer describes it.
         status: "pending",
@@ -470,6 +546,7 @@ exports.retryCommunication = async (req, res, next) => {
       subject: comm.subject,
       message: comm.message,
       recipientTarget: comm.recipientTarget,
+      schoolIds: parseSchoolIds(comm.targetSchoolIds),
     });
 
     const updated = await prisma.platformCommunication.update({
