@@ -172,6 +172,9 @@ exports.getLoginRecords = async (req, res, next) => {
           id: e.id,
           schoolId: e.schoolId,
           schoolName: e.school?.name || "—",
+          // Lets the UI explain a school-less row (parent and platform logins
+          // belong to no school tenant) instead of showing a bare dash.
+          actorType: e.actorType,
           adminName: actor.name,
           adminEmail: actor.email,
           loginAt: e.createdAt,
@@ -191,15 +194,55 @@ exports.getLoginRecords = async (req, res, next) => {
 
 /**
  * GET /api/analytics/features
- * No per-feature usage tracking exists in this codebase yet — returns an
- * honest empty list rather than fabricated adoption numbers. Building this
- * for real needs a product decision on what counts as a trackable
- * feature-usage event.
+ * First real cut of feature adoption: a school counts as having adopted a
+ * feature once it holds any real data in that feature's tables. There is no
+ * per-event usage tracking yet, so this measures lasting artefacts (fees
+ * raised, notes written, tests created), not clicks — and `trend` stays a
+ * placeholder until there is history to compare against.
  */
 exports.getFeatureUsage = async (req, res, next) => {
   try {
-    res.json({ success: true, data: [] });
+    const totalSchools = await prisma.school.count();
+    if (totalSchools === 0) return res.json({ success: true, data: [] });
+
+    // groupBy on schoolId answers "how many distinct schools have ≥1 row"
+    // in one query, without pulling the rows themselves.
+    const schoolsUsing = async (model) =>
+      (await prisma[model].groupBy({ by: ["schoolId"] })).length;
+
+    const [attendance, results, fees, assignments, lessonNotes, schemes, tests] = await Promise.all([
+      // Attendance and published results carry no schoolId column of their
+      // own, so they are reached through the students who own them.
+      prisma.school.count({ where: { Student: { some: { attendance: { some: {} } } } } }),
+      prisma.school.count({ where: { Student: { some: { publishedResultRows: { some: {} } } } } }),
+      schoolsUsing("studentFee"),
+      schoolsUsing("assignment"),
+      schoolsUsing("lessonNote"),
+      schoolsUsing("schemeOfWork"),
+      schoolsUsing("test"),
+    ]);
+
+    const row = (feature, schoolsWithData) => ({
+      feature,
+      adoptionRate: Math.round((schoolsWithData / totalSchools) * 100),
+      totalSchools,
+      trend: "stable",
+    });
+
+    res.json({
+      success: true,
+      data: [
+        row("Attendance", attendance),
+        row("Results & Report Cards", results),
+        row("Fees Management", fees),
+        row("Assignments", assignments),
+        row("Lesson Notes", lessonNotes),
+        row("Scheme of Work", schemes),
+        row("CBT Tests", tests),
+      ],
+    });
   } catch (err) {
+    logger.error("[ANALYTICS] Failed to fetch feature usage", { error: err.message });
     next(err);
   }
 };
