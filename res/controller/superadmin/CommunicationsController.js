@@ -11,6 +11,10 @@ const HEAD_ADMIN_ROLES = ["school_admin", "super_admin"];
 // Platform broadcasts speak as the brand, not as any one school, and the
 // BulkSMSNigeria sender-id limit is 11 characters.
 const PLATFORM_SMS_SENDER = "Qalox";
+// BulkSMSNigeria's default route is promotional and rejects anything it reads
+// as a transactional or one-to-one message (error BSNG-2013). Messages from
+// the platform to a school are that kind, so they ask for the corporate route.
+const PLATFORM_SMS_GATEWAY = "direct-corporate";
 // Only messages nobody has received yet. "sent" and "partial" rows are a
 // record of what recipients actually got, so their text must stay as it was.
 const EDITABLE_STATUSES = ["pending", "failed"];
@@ -225,6 +229,7 @@ const dispatchCommunication = async ({ type, subject, message, recipientTarget, 
           recipients: smsRecipients,
           message,
           sender: PLATFORM_SMS_SENDER,
+          gateway: PLATFORM_SMS_GATEWAY,
         });
         if (dispatchResult.success && dispatchResult.totalSent > 0) {
           status = dispatchResult.totalSent < smsRecipients.length ? "partial" : "sent";
@@ -246,11 +251,22 @@ const dispatchCommunication = async ({ type, subject, message, recipientTarget, 
   return { recipientCount, status, sentAt, dispatchResult, dispatchError };
 };
 
+// When the provider can't use the requested route it may send on another one
+// and say so in `route_notice`. That changes what was delivered and at what
+// price, so the admin is shown it rather than a bare "sent".
+const routeNoticeOf = (dispatchResult) => {
+  const raw = dispatchResult?.raw;
+  const notice = raw?.data?.route_notice ?? raw?.route_notice;
+  return typeof notice === "string" && notice.trim() ? notice.trim() : null;
+};
+
 const outcomeMessage = (type, { status, recipientCount, dispatchResult, dispatchError }) => {
   if (type === "sms") {
-    return status === "failed"
-      ? `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`
-      : `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.`;
+    if (status === "failed") {
+      return `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`;
+    }
+    const notice = routeNoticeOf(dispatchResult);
+    return `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.${notice ? ` Provider note: ${notice}` : ""}`;
   }
   return status === "sent"
     ? `Email sent to ${dispatchResult.sent} of ${recipientCount} recipients${dispatchResult.failed > 0 ? ` (${dispatchResult.failed} failed)` : ""}.`
