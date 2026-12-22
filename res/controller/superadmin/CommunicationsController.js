@@ -1,6 +1,26 @@
 const prisma = require("../../util/prisma");
 const logger = require("../../config/logger");
 const emailService = require("../../Services/EmailService");
+const { sendSms } = require("../../Services/BulkSmsService");
+const { toInternationalFormat } = require("../../util/phoneFormat");
+
+// Same meaning as in SuperAdminController: the school's owning admins, not
+// permission-scoped sub-admins or marketers.
+const HEAD_ADMIN_ROLES = ["school_admin", "super_admin"];
+
+// Platform broadcasts speak as the brand, not as any one school, and the
+// BulkSMSNigeria sender-id limit is 11 characters.
+const PLATFORM_SMS_SENDER = "Qalox";
+
+// One deliverable phone per school: the school's own contact number first,
+// its head admin's as fallback — deduped, because sister schools can share
+// a proprietor's phone and nobody wants the same text twice.
+const smsRecipientsOf = (schools) => {
+  const phones = schools
+    .map((s) => toInternationalFormat(s.phoneNumber || s.admins?.[0]?.phone))
+    .filter(Boolean);
+  return [...new Set(phones)];
+};
 
 const normalizeRecipientTarget = (value) => (typeof value === "string" ? value.trim() : "");
 
@@ -71,7 +91,21 @@ const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter) => {
 
   return prisma.school.findMany({
     where,
-    select: { id: true, email: true, name: true, address: true, city: true, state: true },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      address: true,
+      city: true,
+      state: true,
+      phoneNumber: true,
+      admins: {
+        where: { role: { in: HEAD_ADMIN_ROLES } },
+        select: { phone: true },
+        orderBy: { id: "asc" }, // take:1 with no ordering picks arbitrarily
+        take: 1,
+      },
+    },
   });
 };
 
@@ -134,9 +168,11 @@ exports.getCommunicationRecipients = async (req, res, next) => {
     }
 
     const schools = await getSchoolsForRecipientTarget(recipientTarget, regionFilter);
+    // Count only reachable recipients, so the compose screen's figure matches
+    // what a send can actually deliver to.
     const count = type === "email"
       ? schools.filter((school) => Boolean(school.email)).length
-      : schools.length;
+      : smsRecipientsOf(schools).length;
 
     res.json({ success: true, data: { count, recipientTarget, regionFilter: regionFilter || null, type } });
   } catch (err) {
@@ -149,10 +185,10 @@ exports.getCommunicationRecipients = async (req, res, next) => {
  * POST /api/communications
  *
  * Resolves real recipients (schools/admins) and records a real communication
- * row. For type "email", actually dispatches via Resend. For type "sms",
- * still just records as "pending" — no SMS provider is wired up for
- * platform-wide broadcasts (the existing BulkSMSNigeria integration is scoped
- * to a single school's own quota, not a cross-school broadcast budget).
+ * row. "email" dispatches via Resend; "sms" via BulkSMSNigeria directly —
+ * platform broadcasts spend the platform's own wallet, so no school's
+ * per-term SMS quota is touched (that accounting lives in the school-scoped
+ * senders, not in BulkSmsService).
  */
 exports.sendCommunication = async (req, res, next) => {
   try {
@@ -168,11 +204,13 @@ exports.sendCommunication = async (req, res, next) => {
 
     const schools = await getSchoolsForRecipientTarget(recipientTarget, regionFilter);
     const emailRecipients = schools.map((s) => s.email).filter(Boolean);
-    const recipientCount = type === "email" ? emailRecipients.length : schools.length;
+    const smsRecipients = smsRecipientsOf(schools);
+    const recipientCount = type === "email" ? emailRecipients.length : smsRecipients.length;
 
     let status = "pending";
     let sentAt = null;
     let dispatchResult = null;
+    let dispatchError = null;
 
     if (type === "email") {
       if (emailRecipients.length === 0) {
@@ -189,6 +227,32 @@ exports.sendCommunication = async (req, res, next) => {
         } catch (dispatchErr) {
           logger.error("[COMMUNICATIONS] Email dispatch failed", { error: dispatchErr.message });
           status = "failed";
+        }
+      }
+    } else {
+      if (smsRecipients.length === 0) {
+        status = "failed";
+        dispatchError = "None of the selected schools has a phone number on file.";
+      } else {
+        try {
+          dispatchResult = await sendSms({
+            recipients: smsRecipients,
+            message,
+            sender: PLATFORM_SMS_SENDER,
+          });
+          if (dispatchResult.success && dispatchResult.totalSent > 0) {
+            status = dispatchResult.totalSent < smsRecipients.length ? "partial" : "sent";
+            sentAt = new Date();
+          } else {
+            status = "failed";
+            dispatchError = dispatchResult.message || null;
+          }
+        } catch (dispatchErr) {
+          // A missing API token lands here too — surface the reason instead of
+          // leaving the row "pending" as if something were still coming.
+          logger.error("[COMMUNICATIONS] SMS dispatch failed", { error: dispatchErr.message });
+          status = "failed";
+          dispatchError = dispatchErr.message;
         }
       }
     }
@@ -214,7 +278,9 @@ exports.sendCommunication = async (req, res, next) => {
       success: true,
       message:
         type === "sms"
-          ? "Communication recorded. SMS dispatch is not yet wired up for platform-wide broadcasts."
+          ? status === "failed"
+            ? `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`
+            : `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.`
           : status === "sent"
             ? `Email sent to ${dispatchResult.sent} of ${recipientCount} recipients${dispatchResult.failed > 0 ? ` (${dispatchResult.failed} failed)` : ""}.`
             : "Email dispatch failed.",

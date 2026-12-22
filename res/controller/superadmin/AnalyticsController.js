@@ -168,10 +168,27 @@ exports.getLoginRecords = async (req, res, next) => {
     const data = await Promise.all(
       events.map(async (e) => {
         const actor = await resolveActorDisplay(e.actorType, e.actorId);
+
+        // A parent's login carries no schoolId (one account can span schools),
+        // but their linked children say which school(s) the parent belongs to —
+        // that is the name the admin reading this list actually wants.
+        let schoolName = e.school?.name || null;
+        if (!schoolName && e.actorType === "parent") {
+          const children = await prisma.student.findMany({
+            where: { parentId: e.actorId },
+            select: { school: { select: { name: true } } },
+            distinct: ["schoolId"],
+          });
+          const names = [...new Set(children.map((c) => c.school.name))];
+          if (names.length > 0) {
+            schoolName = names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`;
+          }
+        }
+
         return {
           id: e.id,
           schoolId: e.schoolId,
-          schoolName: e.school?.name || "—",
+          schoolName: schoolName || "—",
           // Lets the UI explain a school-less row (parent and platform logins
           // belong to no school tenant) instead of showing a bare dash.
           actorType: e.actorType,
