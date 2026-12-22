@@ -48,8 +48,10 @@ const resolveRecipientTargetFilter = (recipientTarget, regionFilter) => {
   }
 
   if (["premium", "enterprise", "basic", "standard", "lite"].includes(target)) {
+    // No `mode: "insensitive"` here: Prisma's MySQL connector rejects it, and
+    // MySQL's default collation is case-insensitive anyway.
     return {
-      billingPlan: { name: { contains: target, mode: "insensitive" } },
+      billingPlan: { name: { contains: target } },
     };
   }
 
@@ -65,12 +67,12 @@ const resolveRecipientTargetFilter = (recipientTarget, regionFilter) => {
       return { isSuspended: false };
     }
 
+    // School has no city/state columns — only the free-text address and name
+    // can carry a region. Referencing nonexistent fields makes Prisma throw.
     return {
       isSuspended: false,
       OR: [
         { address: { contains: region } },
-        { city: { contains: region } },
-        { state: { contains: region } },
         { name: { contains: region } },
       ],
     };
@@ -95,9 +97,6 @@ const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter) => {
       id: true,
       email: true,
       name: true,
-      address: true,
-      city: true,
-      state: true,
       phoneNumber: true,
       admins: {
         where: { role: { in: HEAD_ADMIN_ROLES } },
@@ -153,7 +152,7 @@ const dispatchCommunication = async ({ type, subject, message, recipientTarget, 
   if (type === "email") {
     if (emailRecipients.length === 0) {
       status = "failed";
-      dispatchError = "No recipient has an email address on file.";
+      dispatchError = "No reachable recipients — the target may have been deleted, or none has an email address on file.";
     } else {
       try {
         dispatchResult = await emailService.sendBulkEmail({
@@ -172,7 +171,7 @@ const dispatchCommunication = async ({ type, subject, message, recipientTarget, 
   } else {
     if (smsRecipients.length === 0) {
       status = "failed";
-      dispatchError = "No recipient has a phone number on file.";
+      dispatchError = "No reachable recipients — the target may have been deleted, or none has a phone number on file.";
     } else {
       try {
         dispatchResult = await sendSms({
