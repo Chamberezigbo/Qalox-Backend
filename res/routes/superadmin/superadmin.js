@@ -50,6 +50,7 @@ const {
   getCommunications,
   sendCommunication,
   getCommunicationRecipients,
+  retryCommunication,
 } = require("../../controller/superadmin/CommunicationsController");
 const {
   getParentContacts,
@@ -220,6 +221,7 @@ router.delete("/billing/coupons/:id", authenticateSuperAdminJWT, deleteCoupon);
 router.get("/communications", authenticateSuperAdminJWT, getCommunications);
 router.get("/communications/recipients", authenticateSuperAdminJWT, getCommunicationRecipients);
 router.post("/communications", authenticateSuperAdminJWT, sendCommunication);
+router.post("/communications/:id/retry", authenticateSuperAdminJWT, retryCommunication);
 
 // ============================================
 // PARENT CONTACTS (cross-school outreach directory)

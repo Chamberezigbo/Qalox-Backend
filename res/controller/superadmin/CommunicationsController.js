@@ -109,6 +109,119 @@ const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter) => {
   });
 };
 
+// Resolve the concrete inboxes/phones behind a recipientTarget. "marketer:N"
+// names one admin account; every other target resolves to a set of schools.
+const resolveDispatchRecipients = async (recipientTarget, regionFilter) => {
+  const target = normalizeRecipientTarget(recipientTarget);
+
+  if (target.startsWith("marketer:")) {
+    const marketerId = Number(target.split(":")[1]);
+    const marketer =
+      Number.isInteger(marketerId) && marketerId > 0
+        ? await prisma.admin.findUnique({
+            where: { id: marketerId },
+            select: { email: true, phone: true, role: true },
+          })
+        : null;
+    if (!marketer || marketer.role !== "marketer") {
+      throw new Error(`Unsupported recipientTarget: ${recipientTarget}`);
+    }
+    return {
+      emailRecipients: marketer.email ? [marketer.email] : [],
+      smsRecipients: [toInternationalFormat(marketer.phone)].filter(Boolean),
+    };
+  }
+
+  const schools = await getSchoolsForRecipientTarget(target, regionFilter);
+  return {
+    emailRecipients: schools.map((s) => s.email).filter(Boolean),
+    smsRecipients: smsRecipientsOf(schools),
+  };
+};
+
+// One dispatch path for both the first send and a retry, so the two can never
+// drift apart in how they resolve recipients or report failure.
+const dispatchCommunication = async ({ type, subject, message, recipientTarget, regionFilter }) => {
+  const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter);
+  const recipientCount = type === "email" ? emailRecipients.length : smsRecipients.length;
+
+  let status = "pending";
+  let sentAt = null;
+  let dispatchResult = null;
+  let dispatchError = null;
+
+  if (type === "email") {
+    if (emailRecipients.length === 0) {
+      status = "failed";
+      dispatchError = "No recipient has an email address on file.";
+    } else {
+      try {
+        dispatchResult = await emailService.sendBulkEmail({
+          recipients: emailRecipients,
+          subject: subject || "Message from Qalox",
+          html: `<p>${message.replace(/\n/g, "<br/>")}</p>`,
+        });
+        status = dispatchResult.sent > 0 ? "sent" : "failed";
+        sentAt = dispatchResult.sent > 0 ? new Date() : null;
+      } catch (dispatchErr) {
+        logger.error("[COMMUNICATIONS] Email dispatch failed", { error: dispatchErr.message });
+        status = "failed";
+        dispatchError = dispatchErr.message;
+      }
+    }
+  } else {
+    if (smsRecipients.length === 0) {
+      status = "failed";
+      dispatchError = "No recipient has a phone number on file.";
+    } else {
+      try {
+        dispatchResult = await sendSms({
+          recipients: smsRecipients,
+          message,
+          sender: PLATFORM_SMS_SENDER,
+        });
+        if (dispatchResult.success && dispatchResult.totalSent > 0) {
+          status = dispatchResult.totalSent < smsRecipients.length ? "partial" : "sent";
+          sentAt = new Date();
+        } else {
+          status = "failed";
+          dispatchError = dispatchResult.message || null;
+        }
+      } catch (dispatchErr) {
+        // A missing API token lands here too — surface the reason instead of
+        // leaving the row "pending" as if something were still coming.
+        logger.error("[COMMUNICATIONS] SMS dispatch failed", { error: dispatchErr.message });
+        status = "failed";
+        dispatchError = dispatchErr.message;
+      }
+    }
+  }
+
+  return { recipientCount, status, sentAt, dispatchResult, dispatchError };
+};
+
+const outcomeMessage = (type, { status, recipientCount, dispatchResult, dispatchError }) => {
+  if (type === "sms") {
+    return status === "failed"
+      ? `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`
+      : `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.`;
+  }
+  return status === "sent"
+    ? `Email sent to ${dispatchResult.sent} of ${recipientCount} recipients${dispatchResult.failed > 0 ? ` (${dispatchResult.failed} failed)` : ""}.`
+    : `Email dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`;
+};
+
+const serialiseCommunication = (c) => ({
+  id: c.id,
+  type: c.type,
+  subject: c.subject,
+  message: c.message,
+  recipientCount: c.recipientCount,
+  recipientTarget: c.recipientTarget,
+  sentAt: c.sentAt,
+  status: c.status,
+});
+
 /**
  * GET /api/communications
  */
@@ -167,12 +280,10 @@ exports.getCommunicationRecipients = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "type must be 'email' or 'sms'" });
     }
 
-    const schools = await getSchoolsForRecipientTarget(recipientTarget, regionFilter);
     // Count only reachable recipients, so the compose screen's figure matches
     // what a send can actually deliver to.
-    const count = type === "email"
-      ? schools.filter((school) => Boolean(school.email)).length
-      : smsRecipientsOf(schools).length;
+    const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter);
+    const count = type === "email" ? emailRecipients.length : smsRecipients.length;
 
     res.json({ success: true, data: { count, recipientTarget, regionFilter: regionFilter || null, type } });
   } catch (err) {
@@ -202,60 +313,7 @@ exports.sendCommunication = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "type must be 'email' or 'sms'" });
     }
 
-    const schools = await getSchoolsForRecipientTarget(recipientTarget, regionFilter);
-    const emailRecipients = schools.map((s) => s.email).filter(Boolean);
-    const smsRecipients = smsRecipientsOf(schools);
-    const recipientCount = type === "email" ? emailRecipients.length : smsRecipients.length;
-
-    let status = "pending";
-    let sentAt = null;
-    let dispatchResult = null;
-    let dispatchError = null;
-
-    if (type === "email") {
-      if (emailRecipients.length === 0) {
-        status = "failed";
-      } else {
-        try {
-          dispatchResult = await emailService.sendBulkEmail({
-            recipients: emailRecipients,
-            subject: subject || "Message from Qalox",
-            html: `<p>${message.replace(/\n/g, "<br/>")}</p>`,
-          });
-          status = dispatchResult.sent > 0 ? "sent" : "failed";
-          sentAt = dispatchResult.sent > 0 ? new Date() : null;
-        } catch (dispatchErr) {
-          logger.error("[COMMUNICATIONS] Email dispatch failed", { error: dispatchErr.message });
-          status = "failed";
-        }
-      }
-    } else {
-      if (smsRecipients.length === 0) {
-        status = "failed";
-        dispatchError = "None of the selected schools has a phone number on file.";
-      } else {
-        try {
-          dispatchResult = await sendSms({
-            recipients: smsRecipients,
-            message,
-            sender: PLATFORM_SMS_SENDER,
-          });
-          if (dispatchResult.success && dispatchResult.totalSent > 0) {
-            status = dispatchResult.totalSent < smsRecipients.length ? "partial" : "sent";
-            sentAt = new Date();
-          } else {
-            status = "failed";
-            dispatchError = dispatchResult.message || null;
-          }
-        } catch (dispatchErr) {
-          // A missing API token lands here too — surface the reason instead of
-          // leaving the row "pending" as if something were still coming.
-          logger.error("[COMMUNICATIONS] SMS dispatch failed", { error: dispatchErr.message });
-          status = "failed";
-          dispatchError = dispatchErr.message;
-        }
-      }
-    }
+    const outcome = await dispatchCommunication({ type, subject, message, recipientTarget, regionFilter });
 
     const communication = await prisma.platformCommunication.create({
       data: {
@@ -263,40 +321,89 @@ exports.sendCommunication = async (req, res, next) => {
         subject: subject || null,
         message,
         recipientTarget,
-        recipientCount,
-        status,
-        sentAt,
+        recipientCount: outcome.recipientCount,
+        status: outcome.status,
+        sentAt: outcome.sentAt,
         createdByAdminId: adminId,
       },
     });
 
     logger.info("[COMMUNICATIONS] Communication processed", {
-      id: communication.id, type, status, recipientCount, regionFilter, dispatchResult,
+      id: communication.id, type, status: outcome.status, recipientCount: outcome.recipientCount, regionFilter, dispatchResult: outcome.dispatchResult,
     });
 
     res.status(201).json({
       success: true,
-      message:
-        type === "sms"
-          ? status === "failed"
-            ? `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`
-            : `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.`
-          : status === "sent"
-            ? `Email sent to ${dispatchResult.sent} of ${recipientCount} recipients${dispatchResult.failed > 0 ? ` (${dispatchResult.failed} failed)` : ""}.`
-            : "Email dispatch failed.",
-      data: {
-        id: communication.id,
-        type: communication.type,
-        subject: communication.subject,
-        message: communication.message,
-        recipientCount: communication.recipientCount,
-        recipientTarget: communication.recipientTarget,
-        sentAt: communication.sentAt,
-        status: communication.status,
-      },
+      message: outcomeMessage(type, outcome),
+      data: serialiseCommunication(communication),
     });
   } catch (err) {
     logger.error("[COMMUNICATIONS] Failed to send communication", { error: err.message });
+    next(err);
+  }
+};
+
+/**
+ * POST /api/communications/:id/retry
+ * Re-runs a pending/failed/partial communication against its stored audience
+ * and updates the SAME row — history shows what finally happened, not a
+ * trail of duplicates. Two refusals: an already-sent message (a retry would
+ * message everyone twice; compose a new one instead), and a region broadcast
+ * (the region text is not stored with the record, so a faithful retry is
+ * impossible — without this check it would quietly go to EVERY active school).
+ */
+exports.retryCommunication = async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ success: false, message: "Invalid communication id" });
+    }
+
+    const comm = await prisma.platformCommunication.findUnique({ where: { id } });
+    if (!comm) {
+      return res.status(404).json({ success: false, message: "Communication not found" });
+    }
+    if (comm.status === "sent") {
+      return res.status(409).json({
+        success: false,
+        message: "This message was already delivered. Compose a new one instead of re-sending it.",
+      });
+    }
+    if (normalizeRecipientTarget(comm.recipientTarget) === "region") {
+      return res.status(409).json({
+        success: false,
+        message: "Region broadcasts cannot be retried — the region filter is not stored with the record. Compose a new region message instead.",
+      });
+    }
+
+    const outcome = await dispatchCommunication({
+      type: comm.type,
+      subject: comm.subject,
+      message: comm.message,
+      recipientTarget: comm.recipientTarget,
+    });
+
+    const updated = await prisma.platformCommunication.update({
+      where: { id },
+      data: {
+        status: outcome.status,
+        // A failed retry keeps the original sentAt (if any) rather than nulling history.
+        sentAt: outcome.sentAt ?? comm.sentAt,
+        recipientCount: outcome.recipientCount,
+      },
+    });
+
+    logger.info("[COMMUNICATIONS] Communication retried", {
+      id, type: comm.type, status: outcome.status, recipientCount: outcome.recipientCount,
+    });
+
+    res.json({
+      success: outcome.status !== "failed",
+      message: outcomeMessage(comm.type, outcome),
+      data: serialiseCommunication(updated),
+    });
+  } catch (err) {
+    logger.error("[COMMUNICATIONS] Failed to retry communication", { error: err.message });
     next(err);
   }
 };
