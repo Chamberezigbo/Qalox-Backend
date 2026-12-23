@@ -3,17 +3,20 @@ const logger = require("../../config/logger");
 const emailService = require("../../Services/EmailService");
 const { sendSms } = require("../../Services/BulkSmsService");
 const { toInternationalFormat } = require("../../util/phoneFormat");
+const { smsSenderIdFromSchoolName } = require("../../util/smsSenderId");
 
 // Same meaning as in SuperAdminController: the school's owning admins, not
 // permission-scoped sub-admins or marketers.
 const HEAD_ADMIN_ROLES = ["school_admin", "super_admin"];
 
-// Platform broadcasts speak as the brand, not as any one school, and the
-// BulkSMSNigeria sender-id limit is 11 characters.
+// A message to a school goes out in the same format as the school portal's
+// absence SMS (AttendanceService.sendAbsenceSms): one request per phone, the
+// sender ID taken from the school's own name, and "School name: " in front of
+// the text. The two below are only for a recipient that has no school, which
+// today is a marketer: the brand as the sender (the provider's limit is 11
+// characters) on the corporate route, the one route the provider has accepted
+// the name "Qalox" on.
 const PLATFORM_SMS_SENDER = "Qalox";
-// BulkSMSNigeria's default route is promotional and rejects anything it reads
-// as a transactional or one-to-one message (error BSNG-2013). Messages from
-// the platform to a school are that kind, so they ask for the corporate route.
 const PLATFORM_SMS_GATEWAY = "direct-corporate";
 // Only messages nobody has received yet. "sent" and "partial" rows are a
 // record of what recipients actually got, so their text must stay as it was.
@@ -21,12 +24,78 @@ const EDITABLE_STATUSES = ["pending", "failed"];
 
 // One deliverable phone per school: the school's own contact number first,
 // its head admin's as fallback — deduped, because sister schools can share
-// a proprietor's phone and nobody wants the same text twice.
-const smsRecipientsOf = (schools) => {
-  const phones = schools
-    .map((s) => toInternationalFormat(s.phoneNumber || s.admins?.[0]?.phone))
-    .filter(Boolean);
-  return [...new Set(phones)];
+// a proprietor's phone and nobody wants the same text twice. Each phone keeps
+// the school it was found on (the first, when two share one), because the
+// message is sent in that school's name.
+const smsTargetsOf = (schools) => {
+  const seen = new Set();
+  const targets = [];
+  for (const school of schools) {
+    const phone = toInternationalFormat(school.phoneNumber || school.admins?.[0]?.phone);
+    if (!phone || seen.has(phone)) continue;
+    seen.add(phone);
+    targets.push({ phone, school });
+  }
+  return targets;
+};
+
+// The school's name as it is written in front of a message: no stray spaces,
+// and a plain apostrophe in place of a curly one, which a phone's basic
+// character set does not have (a curly one makes the whole SMS cost more).
+const schoolNameForSms = (school) =>
+  String(school?.name || "").replace(/[‘’]/g, "'").replace(/\s+/g, " ").trim();
+
+// One SMS to one phone. With a school: the absence-SMS format. Without one
+// (a marketer): the platform's own sender on the corporate route.
+const sendOneSms = ({ phone, school }, message) => {
+  if (!school) {
+    return sendSms({ recipients: [phone], message, sender: PLATFORM_SMS_SENDER, gateway: PLATFORM_SMS_GATEWAY });
+  }
+  const name = schoolNameForSms(school);
+  return sendSms({
+    recipients: [phone],
+    message: name ? `${name}: ${message}` : message,
+    sender: smsSenderIdFromSchoolName(school),
+  });
+};
+
+// Sends to each phone in turn, as the absence SMS does, and adds the answers
+// up into the shape one sendSms call returns, so the rest of this file reads
+// the result the same way. One phone failing does not stop the others.
+const sendSmsToEach = async (targets, message) => {
+  let totalSent = 0;
+  let cost = 0;
+  let lastAccepted = null;
+  const failures = [];
+
+  for (const target of targets) {
+    try {
+      const result = await sendOneSms(target, message);
+      if (result.success && result.totalSent > 0) {
+        totalSent += 1;
+        cost += result.cost || 0;
+        lastAccepted = result;
+      } else {
+        failures.push(result.message || "The SMS provider did not accept the message.");
+      }
+    } catch (err) {
+      // A missing API token lands here too.
+      failures.push(err.message);
+    }
+  }
+
+  if (failures.length > 0) {
+    logger.warn("[COMMUNICATIONS] Some SMS were not sent", { failed: failures.length, of: targets.length, firstReason: failures[0] });
+  }
+
+  return {
+    success: totalSent > 0,
+    totalSent,
+    failed: failures.length,
+    cost,
+    message: failures[0] ?? null,
+    raw: lastAccepted?.raw ?? null,
+  };
 };
 
 const normalizeRecipientTarget = (value) => (typeof value === "string" ? value.trim() : "");
@@ -137,6 +206,7 @@ const getSchoolsForRecipientTarget = async (recipientTarget, regionFilter, schoo
       name: true,
       isSuspended: true,
       phoneNumber: true,
+      prefix: true, // the sender ID falls back to it when the name has no letters or digits
       admins: {
         where: { role: { in: HEAD_ADMIN_ROLES } },
         select: { phone: true },
@@ -164,17 +234,23 @@ const resolveDispatchRecipients = async (recipientTarget, regionFilter, schoolId
     if (!marketer || marketer.role !== "marketer") {
       throw new Error(`Unsupported recipientTarget: ${recipientTarget}`);
     }
+    // No school: sent in the platform's own name.
+    const smsTargets = [toInternationalFormat(marketer.phone)].filter(Boolean).map((phone) => ({ phone, school: null }));
     return {
       emailRecipients: marketer.email ? [marketer.email] : [],
-      smsRecipients: [toInternationalFormat(marketer.phone)].filter(Boolean),
+      smsTargets,
+      smsRecipients: smsTargets.map((t) => t.phone),
       schools: [],
     };
   }
 
   const schools = await getSchoolsForRecipientTarget(target, regionFilter, schoolIds);
+  const smsTargets = smsTargetsOf(schools);
   return {
     emailRecipients: schools.map((s) => s.email).filter(Boolean),
-    smsRecipients: smsRecipientsOf(schools),
+    smsTargets,
+    // The phones alone, for the callers that only count them.
+    smsRecipients: smsTargets.map((t) => t.phone),
     schools,
   };
 };
@@ -192,8 +268,8 @@ const audienceEntry = (s) => ({
 // One dispatch path for both the first send and a retry, so the two can never
 // drift apart in how they resolve recipients or report failure.
 const dispatchCommunication = async ({ type, subject, message, recipientTarget, regionFilter, schoolIds }) => {
-  const { emailRecipients, smsRecipients } = await resolveDispatchRecipients(recipientTarget, regionFilter, schoolIds);
-  const recipientCount = type === "email" ? emailRecipients.length : smsRecipients.length;
+  const { emailRecipients, smsTargets } = await resolveDispatchRecipients(recipientTarget, regionFilter, schoolIds);
+  const recipientCount = type === "email" ? emailRecipients.length : smsTargets.length;
 
   let status = "pending";
   let sentAt = null;
@@ -220,30 +296,21 @@ const dispatchCommunication = async ({ type, subject, message, recipientTarget, 
       }
     }
   } else {
-    if (smsRecipients.length === 0) {
+    if (smsTargets.length === 0) {
       status = "failed";
       dispatchError = "No reachable recipients — the target may have been deleted, or none has a phone number on file.";
     } else {
-      try {
-        dispatchResult = await sendSms({
-          recipients: smsRecipients,
-          message,
-          sender: PLATFORM_SMS_SENDER,
-          gateway: PLATFORM_SMS_GATEWAY,
-        });
-        if (dispatchResult.success && dispatchResult.totalSent > 0) {
-          status = dispatchResult.totalSent < smsRecipients.length ? "partial" : "sent";
-          sentAt = new Date();
-        } else {
-          status = "failed";
-          dispatchError = dispatchResult.message || null;
-        }
-      } catch (dispatchErr) {
-        // A missing API token lands here too — surface the reason instead of
-        // leaving the row "pending" as if something were still coming.
-        logger.error("[COMMUNICATIONS] SMS dispatch failed", { error: dispatchErr.message });
+      dispatchResult = await sendSmsToEach(smsTargets, message);
+      if (dispatchResult.totalSent > 0) {
+        status = dispatchResult.totalSent < smsTargets.length ? "partial" : "sent";
+        sentAt = new Date();
+      } else {
+        // Nobody was reached — a missing API token ends here too. The reason
+        // is surfaced instead of leaving the row "pending" as if something
+        // were still coming.
+        logger.error("[COMMUNICATIONS] SMS dispatch failed", { error: dispatchResult.message });
         status = "failed";
-        dispatchError = dispatchErr.message;
+        dispatchError = dispatchResult.message || null;
       }
     }
   }
@@ -266,7 +333,10 @@ const outcomeMessage = (type, { status, recipientCount, dispatchResult, dispatch
       return `SMS dispatch failed${dispatchError ? `: ${dispatchError}` : "."}`;
     }
     const notice = routeNoticeOf(dispatchResult);
-    return `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.${notice ? ` Provider note: ${notice}` : ""}`;
+    // Some went and some did not: say why the first one failed, so the admin
+    // is not left guessing what "2 of 5" means.
+    const missed = status === "partial" && dispatchResult.message ? ` Not sent to the rest: ${dispatchResult.message}` : "";
+    return `SMS sent to ${dispatchResult.totalSent} of ${recipientCount} recipient${recipientCount === 1 ? "" : "s"}.${missed}${notice ? ` Provider note: ${notice}` : ""}`;
   }
   return status === "sent"
     ? `Email sent to ${dispatchResult.sent} of ${recipientCount} recipients${dispatchResult.failed > 0 ? ` (${dispatchResult.failed} failed)` : ""}.`
@@ -593,4 +663,8 @@ exports.retryCommunication = async (req, res, next) => {
 module.exports = {
   ...module.exports,
   resolveRecipientTargetFilter,
+  // For the tests.
+  smsTargetsOf,
+  schoolNameForSms,
+  sendSmsToEach,
 };
