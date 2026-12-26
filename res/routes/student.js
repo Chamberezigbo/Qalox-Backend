@@ -38,10 +38,11 @@ const studentSchema = Joi.object({
 
 router.use(auth);
 
-// Notification bell
-router.get("/notifications", notificationController.student.list);
-router.patch("/notifications/:id/read", notificationController.student.markRead);
-router.patch("/notifications/read-all", notificationController.student.markAllRead);
+// Notification bell. studentAuthMiddleware is on every route on purpose: the file-wide sign-in above
+// accepts a token of ANY role, and these routes read the student id that this middleware takes from the token.
+router.get("/notifications", studentAuthMiddleware, notificationController.student.list);
+router.patch("/notifications/:id/read", studentAuthMiddleware, notificationController.student.markRead);
+router.patch("/notifications/read-all", studentAuthMiddleware, notificationController.student.markAllRead);
 
 // Chat with the teachers of their own class
 router.get("/chat/contacts", studentAuthMiddleware, chatController.student.contacts);

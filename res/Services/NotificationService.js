@@ -6,7 +6,17 @@ const prisma = require("../util/prisma");
  * the actual trigger points elsewhere in the codebase.
  */
 
+// Prisma treats a filter whose value is undefined as "no filter", so a missing recipient would match every
+// recipient. Refuse before asking the database anything.
+const requireRecipient = (recipientType, recipientId) => {
+  const typeOk = typeof recipientType === "string" && recipientType !== "";
+  if (!typeOk || !Number.isInteger(recipientId) || recipientId <= 0) {
+    throw new Error("A notification query needs a recipient type and a valid recipient id");
+  }
+};
+
 const listNotifications = async ({ recipientType, recipientId, page = 1, limit = 20 }) => {
+  requireRecipient(recipientType, recipientId);
   const where = { recipientType, recipientId };
   const [notifications, total, unreadCount] = await Promise.all([
     prisma.userNotification.findMany({
@@ -30,6 +40,7 @@ const listNotifications = async ({ recipientType, recipientId, page = 1, limit =
 };
 
 const markRead = async ({ recipientType, recipientId, notificationId }) => {
+  requireRecipient(recipientType, recipientId);
   const result = await prisma.userNotification.updateMany({
     where: { id: notificationId, recipientType, recipientId },
     data: { isRead: true },
@@ -38,6 +49,7 @@ const markRead = async ({ recipientType, recipientId, notificationId }) => {
 };
 
 const markAllRead = async ({ recipientType, recipientId }) => {
+  requireRecipient(recipientType, recipientId);
   await prisma.userNotification.updateMany({
     where: { recipientType, recipientId, isRead: false },
     data: { isRead: true },
