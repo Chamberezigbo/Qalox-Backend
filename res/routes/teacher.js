@@ -15,6 +15,9 @@ const uploadSchemeOfWork = require("../middleware/uploadSchemeOfWork");
 const notificationController = require("../controller/NotificationController");
 const chatController = require("../controller/ChatController");
 const uploadChat = require("../middleware/uploadChat");
+const pushController = require("../controller/PushController");
+const pushSchemas = require("../schemas/pushSchemas");
+const validate = require("../middleware/validator");
 
 
 const router = express.Router();
@@ -53,6 +56,12 @@ router.post("/chat/conversations", teacherAuthMiddleware, chatController.teacher
 router.get("/chat/conversations/:id/messages", teacherAuthMiddleware, chatController.teacher.messages);
 router.post("/chat/conversations/:id/messages", teacherAuthMiddleware, uploadChat.single("file"), chatController.teacher.send);
 router.patch("/chat/conversations/:id/read", teacherAuthMiddleware, chatController.teacher.read);
+
+// Pop-up alerts on this phone or computer (Web Push)
+router.get("/push/config", teacherAuthMiddleware, pushController.teacher.config);
+router.post("/push/subscribe", teacherAuthMiddleware, validate(pushSchemas.subscribeSchema), pushController.teacher.subscribe);
+router.post("/push/unsubscribe", teacherAuthMiddleware, validate(pushSchemas.unsubscribeSchema), pushController.teacher.unsubscribe);
+router.post("/push/test", teacherAuthMiddleware, pushController.teacher.test);
 
 // Get students assigned to teacher
 router.get("/my-students", teacherAuthMiddleware, teacherController.getStudentsForGrading);

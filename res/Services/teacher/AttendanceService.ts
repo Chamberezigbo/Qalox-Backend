@@ -2,6 +2,7 @@
 import prisma from "../../util/prisma";
 const logger = require("../../config/logger");
 const bulkSms = require("../../Services/BulkSmsService");
+const PushService = require("../../Services/PushService");
 const { getSmsQuotaForSchool } = require("../../util/getSmsQuotaForSchool");
 const { toInternationalFormat } = require("../../util/phoneFormat");
 const { smsSenderIdFromSchoolName } = require("../../util/smsSenderId");
@@ -49,7 +50,12 @@ export class AttendanceService {
 
         const day = toDateOnly(date);
 
+        // Parents to give a pop-up to once the register has committed. Filled inside the transaction,
+        // used only after it: a pop-up for an alert that rolled back would be a lie.
+        const absenceAlerts: Array<{ parentId: number; studentId: number; type: string; message: string }> = [];
+
         await prisma.$transaction(async (tx) => {
+            absenceAlerts.length = 0;
             for (const r of toMark) {
                 await tx.attendance.upsert({
                     where: { studentId_date: { studentId: r.studentId, date: day } },
@@ -63,16 +69,27 @@ export class AttendanceService {
             for (const r of newlyAbsent) {
                 const student = validById.get(r.studentId)!;
                 if (!student.parentId) continue;
-                await tx.parentAlert.create({
-                    data: {
-                        parentId: student.parentId,
-                        studentId: student.id,
-                        type: "absence",
-                        message: `${student.name} ${student.surname} was marked absent on ${date}`,
-                    },
-                });
+                const alert = {
+                    parentId: student.parentId,
+                    studentId: student.id,
+                    type: "absence",
+                    message: `${student.name} ${student.surname} was marked absent on ${date}`,
+                };
+                await tx.parentAlert.create({ data: alert });
+                absenceAlerts.push(alert);
             }
         }, { timeout: 20000 });
+
+        // The register is saved for good: now the pop-ups. Not awaited and unable to throw, so marking
+        // attendance can never fail, or wait, because of one.
+        try {
+            if (absenceAlerts.length > 0) {
+                const sent = PushService.notifyParentAlerts(absenceAlerts);
+                if (sent && typeof sent.catch === "function") sent.catch(() => {});
+            }
+        } catch (err) {
+            // A pop-up is only a bonus: the attendance is recorded.
+        }
 
         // Real SMS to the guardian's phone, on absence only — deliberately outside
         // the transaction above (a network call has no business holding a DB

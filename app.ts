@@ -148,6 +148,9 @@ async function startServer() {
     const PORT = process.env.PORT || 3000;
     app.listen(PORT, () => console.log(`Server is running on port ${PORT}`));
 
+    // One line saying whether pop-up alerts (Web Push) are on, and if not, which setting is missing.
+    try { require("./res/Services/PushService").logStatus(); } catch (err) { /* only a courtesy: never blocks boot */ }
+
     // Daily at 2am server time — purges stale data past each model's
     // retention window (assignments + R2 attachments, finished bulk-import
     // staging data, old login events, read/stale notifications, dead auth

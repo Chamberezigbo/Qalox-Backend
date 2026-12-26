@@ -3,6 +3,9 @@ const express = require("express");
 const { ParentAuthController } = require("../controller/auth/ParentAuthController");
 const { ParentController } = require("../controller/ParentController");
 const { parentAuthMiddleware } = require("../middleware/parentMiddleware");
+const pushController = require("../controller/PushController");
+const pushSchemas = require("../schemas/pushSchemas");
+const validate = require("../middleware/validator");
 
 const router = express.Router();
 
@@ -28,6 +31,12 @@ router.get("/children/:studentId/fees/:studentFeeId/receipt", parentAuthMiddlewa
 
 router.get("/alerts", parentAuthMiddleware, parentController.getAlerts);
 router.patch("/alerts/:alertId/read", parentAuthMiddleware, parentController.markAlertRead);
+
+// Pop-up alerts on this phone or computer (Web Push)
+router.get("/push/config", parentAuthMiddleware, pushController.parent.config);
+router.post("/push/subscribe", parentAuthMiddleware, validate(pushSchemas.subscribeSchema), pushController.parent.subscribe);
+router.post("/push/unsubscribe", parentAuthMiddleware, validate(pushSchemas.unsubscribeSchema), pushController.parent.unsubscribe);
+router.post("/push/test", parentAuthMiddleware, pushController.parent.test);
 router.patch("/change-password", parentAuthMiddleware, parentController.changePassword);
 
 module.exports = router;

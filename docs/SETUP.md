@@ -255,6 +255,66 @@ tail -f error.log | grep "\[DOCS\]"
 
 ---
 
+## Pop-up notifications (Web Push)
+
+Qalox can show a pop-up on a phone or computer for a new chat message or a new bell notification, even when Qalox is closed. A person switches it on once on each device, from the portal. For this the server needs three settings. Without them pop-ups simply stay off: the app, chat and the bell work exactly as before, and nothing crashes.
+
+### The three settings
+
+| Variable | What it is |
+|---|---|
+| `VAPID_PUBLIC_KEY` | The public key: URL-safe base64, no `=` padding (87 characters). The portal asks the server for it and uses it to register a device. |
+| `VAPID_PRIVATE_KEY` | The private key: URL-safe base64, no padding (43 characters). A secret. Never commit it, paste it into chat or print it in a log. |
+| `VAPID_SUBJECT` | Who is sending, so a push service can contact you: `mailto:you@yourschool.com` or an `https://` address. Optional when `SCHOOL_PORTAL_URL` already starts with `https://` (that address is used). Set but wrong means pop-ups stay off. |
+
+Make the key pair once, on any computer:
+
+```bash
+npx web-push generate-vapid-keys
+```
+
+It prints a public and a private key. Put them in the server's environment (the `.env` file locally, the host's environment settings in production), keep the private key out of Git, then restart the server. All servers behind the same app (and every deploy) must use the same pair.
+
+### What the server says when it starts
+
+One `[PUSH]` line, printed just before "Server is running on port ..." (both appear within the first moments after start). It names settings, never values.
+
+| Line | Meaning |
+|---|---|
+| `[PUSH] Pop-up notifications are ON (VAPID keys loaded).` | Ready. |
+| `[PUSH] Pop-up notifications are OFF: VAPID_PUBLIC_KEY is not set; ...` | Lists each setting that is missing or not valid, and what a valid one looks like. Pop-ups stay off until fixed. |
+| `[PUSH] Pop-up notifications are OFF: VAPID_PRIVATE_KEY does not belong to VAPID_PUBLIC_KEY ...` | Each key looks fine alone, but they come from different pairs, so every push service would refuse the pop-ups. Pop-ups stay off (the portal shows no switch) until you generate one new pair and set both. |
+| `[PUSH] A push service refused our VAPID keys ...` (while the server runs, at most once an hour) | The keys the server uses are not the ones the devices registered with, or are wrong. See "Changing the keys". |
+
+### Check it is working
+
+Each role has the same four endpoints under its own prefix: `/api/admin/push/...`, `/api/teacher/push/...`, `/api/student/push/...` and `/api/parent/push/...`, each with that role's normal sign-in (`Authorization: Bearer <token>`).
+
+| Request | What it does |
+|---|---|
+| `GET /api/<role>/push/config` | `{ "success": true, "data": { "enabled": true, "publicKey": "..." } }`. `enabled: false` (with `publicKey: null`) means the server is not set up: read the boot line. |
+| `POST /api/<role>/push/subscribe` | Registers this device: the body is the browser's `PushSubscription.toJSON()`. Answers `{ "subscribed": true }`, or 503 when the server is not set up. |
+| `POST /api/<role>/push/unsubscribe` | Body `{ "endpoint": "..." }`. Removes that device, only for the person it belongs to. |
+| `POST /api/<role>/push/test` | Sends a test pop-up to the caller's own devices: `{ "sent": <number of devices reached> }`. Once every 20 seconds per person. |
+
+For example, with a teacher's token: `GET /api/teacher/push/config`. If it says `"enabled": true`, switch pop-ups on in the portal and press the test button.
+
+### Good to know
+
+- **Database.** Devices are stored in a new table, `push_subscriptions` (migration `20261226120000_push_subscriptions`). Run `npx prisma migrate deploy` when deploying. The `web-push` package is in `package.json`, so `npm ci` installs it.
+- **One person per device.** A device belongs to one person at a time: if someone else signs in on the same browser and switches pop-ups on, the device moves to them. A person keeps at most 10 devices; registering an 11th removes their oldest.
+- **A device's own keys** must have the exact shape browsers make (RFC 8291): `p256dh` is 65 bytes starting with 4 (87 characters) and `auth` is 16 bytes (22 characters), both URL-safe base64 without padding. Anything else is refused with a 400.
+- **Only the browsers' own push services** are accepted as a device address (Chrome and Android: `fcm.googleapis.com`; Firefox: `push.services.mozilla.com`; Safari: `push.apple.com`; Edge: `notify.windows.com`). Anything else is refused with a 400, because the server calls that address.
+- **HTTPS.** Browsers only offer pop-ups on `https://` pages (and `localhost`). iPhone and iPad only after Qalox is added to the Home Screen.
+- **Devices that are gone** (app removed, permission revoked) are forgotten automatically the first time a push service says so.
+- **A school locked for non-payment** blocks every change by admins and teachers, including switching pop-ups on or off and the test button (they get a 402), until it is paid. Students and parents are not affected. Pop-ups already switched on keep arriving.
+
+### Changing the keys
+
+A device registers with the public key that was in use at the time, and only that key can reach it. If you change `VAPID_PUBLIC_KEY` or `VAPID_PRIVATE_KEY` later, **every device must register again**: each person switches pop-ups off and on once on each device. Until they do, the push services refuse the server's pop-ups and the `[PUSH] A push service refused our VAPID keys` line appears in the log. Do not change the keys without a reason; if a key leaks, generate a new pair and tell people to switch pop-ups off and on again.
+
+---
+
 ## 📞 Support
 
 **Getting Help:**

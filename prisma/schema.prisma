@@ -1784,6 +1784,29 @@ model UserNotification {
   @@map("user_notifications")
 }
 
+// One row per browser/phone a person turned pop-up alerts on for (Web Push). A device has ONE
+// owner at a time: endpointHash is unique, so signing in as someone else on a shared device and
+// subscribing again takes it over. No relations (relationMode = "prisma"): the owner is
+// (recipientType, recipientId), the same pair UserNotification uses, plus "parent" for ParentAlert.
+// Named registeredAt/updatedAt, never createdAt: the shared client trims every createdAt to a date.
+model PushSubscription {
+  id            Int      @id @default(autoincrement())
+  recipientType String   @db.VarChar(20) // admin, teacher, student, parent
+  recipientId   Int      // Admin.id, Staff.id, Student.id or Parent.id depending on recipientType
+  schoolId      Int?     // null for a parent: one parent account can have children in several schools
+  endpointHash  String   @unique @db.VarChar(64) // sha256 (hex) of the endpoint
+  endpoint      String   @db.Text
+  p256dh        String   @db.VarChar(255)
+  auth          String   @db.VarChar(255)
+  userAgent     String?  @db.VarChar(255)
+  registeredAt  DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@index([recipientType, recipientId])
+  @@index([schoolId])
+  @@map("push_subscriptions")
+}
+
 // ============================================
 // AI LESSON NOTES, EXAM QUESTIONS & CBT
 // ============================================

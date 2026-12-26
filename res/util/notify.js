@@ -1,5 +1,24 @@
 const prisma = require("./prisma");
 const logger = require("../config/logger");
+const PushService = require("../Services/PushService");
+
+/**
+ * The pop-up that goes with a bell notification, for a phone or computer the person switched alerts on
+ * for. It opens the notification's own page, or the person's home page when it has none. Not awaited and
+ * unable to throw: the notification is already saved, and a pop-up is only a bonus.
+ */
+const popUp = (recipientType, recipientId, { title, message, link }) => {
+  try {
+    const sent = PushService.notifyUser(recipientType, recipientId, {
+      title,
+      body: message,
+      url: link || PushService.roleHomeUrl(recipientType),
+    });
+    if (sent && typeof sent.catch === "function") sent.catch(() => {});
+  } catch (err) {
+    /* ignore */
+  }
+};
 
 /**
  * Create a UserNotification row for an admin/teacher/student recipient.
@@ -15,7 +34,9 @@ const createNotification = async ({ recipientType, recipientId, schoolId, title,
     });
   } catch (err) {
     logger.error("[NOTIFY] Failed to create notification", { recipientType, recipientId, type, error: err.message });
+    return;
   }
+  popUp(recipientType, recipientId, { title, message, link });
 };
 
 module.exports = { createNotification };

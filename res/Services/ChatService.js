@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const prisma = require("../util/prisma");
 const r2 = require("./R2Service");
+const PushService = require("./PushService");
 const { AppError } = require("../util/AppError");
 
 /**
@@ -278,6 +279,22 @@ async function markRead(me, conversationId) {
 
 const safeFileName = (name) => String(name || "file").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80);
 
+/**
+ * A pop-up for the other person in the thread (the portal's own roles: STAFF is a "teacher"), for a phone
+ * or computer they switched alerts on for. Called once the message is saved. Not awaited and unable to
+ * throw: the message is already sent, and a pop-up is only a bonus.
+ */
+function popUpForMessage({ sender, other, conversationId, text, attachmentName }) {
+  try {
+    const recipientType = other.userType === STAFF ? "teacher" : "student";
+    const payload = PushService.chatPayload({ recipientType, conversationId, senderName: sender.name, text, attachmentName });
+    const sent = PushService.notifyUser(recipientType, other.userId, payload, { urgency: "high" });
+    if (sent && typeof sent.catch === "function") sent.catch(() => {});
+  } catch (err) {
+    /* ignore */
+  }
+}
+
 async function sendMessage(me, conversationId, { body, file } = {}) {
   const text = String(body ?? "").trim();
   if (!text && !file) throw new AppError("Write a message or attach a file.", 400);
@@ -302,6 +319,7 @@ async function sendMessage(me, conversationId, { body, file } = {}) {
   const preview = text ? text.slice(0, 140) : `Attachment: ${attachment.attachmentName}`.slice(0, 140);
   await prisma.chatConversation.update({ where: { id: conversationId }, data: { lastMessageAt: message.sentAt, lastMessagePreview: preview } });
   await prisma.chatParticipant.update({ where: { id: participant.id }, data: { lastReadMessageId: message.id } });
+  popUpForMessage({ sender: self, other, conversationId, text, attachmentName: attachment.attachmentName });
   return presentMessage(message, me);
 }
 

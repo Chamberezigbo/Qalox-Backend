@@ -185,6 +185,8 @@ const {
 
 const auth = require("../../middleware/authenticateSuperAdmin");
 const notificationController = require("../../controller/NotificationController");
+const pushController = require("../../controller/PushController");
+const pushSchemas = require("../../schemas/pushSchemas");
 
 const router = express.Router();
 
@@ -222,6 +224,13 @@ router.patch(
 router.get("/notifications", auth.authenticateSchoolLevelAdmin, notificationController.admin.list);
 router.patch("/notifications/:id/read", auth.authenticateSchoolLevelAdmin, notificationController.admin.markRead);
 router.patch("/notifications/read-all", auth.authenticateSchoolLevelAdmin, notificationController.admin.markAllRead);
+
+// Pop-up alerts on this phone or computer (Web Push). Two path segments each, so the catch-all PUT/DELETE
+// "/:id" above can never take them. Any school-level admin, sub-admins included, so no permission gate.
+router.get("/push/config", auth.authenticateSchoolLevelAdmin, auth.attachSchoolId, pushController.admin.config);
+router.post("/push/subscribe", auth.authenticateSchoolLevelAdmin, auth.attachSchoolId, validate(pushSchemas.subscribeSchema), pushController.admin.subscribe);
+router.post("/push/unsubscribe", auth.authenticateSchoolLevelAdmin, auth.attachSchoolId, validate(pushSchemas.unsubscribeSchema), pushController.admin.unsubscribe);
+router.post("/push/test", auth.authenticateSchoolLevelAdmin, auth.attachSchoolId, pushController.admin.test);
 
 // Student routes — sub-admins need PERMISSIONS.STUDENTS_MANAGE; head admins always pass
 router.get("/students", auth.authenticateSchoolLevelAdmin, auth.requirePermission(PERMISSIONS.STUDENTS_MANAGE), auth.attachSchoolId, getStudentDetails);

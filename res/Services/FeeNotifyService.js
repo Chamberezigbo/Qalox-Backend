@@ -1,5 +1,6 @@
 const prisma = require("../util/prisma");
 const logger = require("../config/logger");
+const PushService = require("./PushService");
 const { sendEmail } = require("./EmailService");
 const { brandedEmail } = require("../util/emailTemplate");
 const { resolveBranding } = require("../util/campusBranding");
@@ -22,6 +23,19 @@ const dateText = (d) => new Date(d).toLocaleDateString("en-GB", { day: "numeric"
 /** The sentence a parent reads, shared by the alert and the email. */
 function describeFee({ title, studentName, total, dueDate }) {
   return `${title} for ${studentName}: ${naira(total)}${dueDate ? `, due ${dateText(dueDate)}` : ""}.`;
+}
+
+/**
+ * The pop-up that goes with each alert, for a phone or computer the parent switched alerts on for. Called
+ * once the alerts are saved. Not awaited and unable to throw: a pop-up is only a bonus.
+ */
+function popUp(alerts) {
+  try {
+    const sent = PushService.notifyParentAlerts(alerts);
+    if (sent && typeof sent.catch === "function") sent.catch(() => {});
+  } catch (err) {
+    /* ignore */
+  }
 }
 
 /**
@@ -54,6 +68,7 @@ async function notifyNewFees({ schoolId, studentFeeIds }) {
     if (alerts.length > 0) {
       await prisma.parentAlert.createMany({ data: alerts });
       summary.alerts = alerts.length;
+      popUp(alerts);
     }
 
     const withEmail = invoices.filter((i) => i.student.guardianEmail);

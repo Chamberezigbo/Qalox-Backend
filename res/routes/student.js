@@ -13,6 +13,9 @@ const notificationController = require("../controller/NotificationController");
 const chatController = require("../controller/ChatController");
 const uploadChat = require("../middleware/uploadChat");
 const { studentAuthMiddleware } = require("../middleware/studentMiddleware");
+const pushController = require("../controller/PushController");
+const pushSchemas = require("../schemas/pushSchemas");
+const validate = require("../middleware/validator");
 
 const studentAuthController = new StudentAuthController();
 
@@ -48,6 +51,13 @@ router.post("/chat/conversations", studentAuthMiddleware, chatController.student
 router.get("/chat/conversations/:id/messages", studentAuthMiddleware, chatController.student.messages);
 router.post("/chat/conversations/:id/messages", studentAuthMiddleware, uploadChat.single("file"), chatController.student.send);
 router.patch("/chat/conversations/:id/read", studentAuthMiddleware, chatController.student.read);
+
+// Pop-up alerts on this phone or computer (Web Push). studentAuthMiddleware is on every route on purpose:
+// the file-wide auth above accepts a token of ANY role, and these routes read the student id from the token.
+router.get("/push/config", studentAuthMiddleware, pushController.student.config);
+router.post("/push/subscribe", studentAuthMiddleware, validate(pushSchemas.subscribeSchema), pushController.student.subscribe);
+router.post("/push/unsubscribe", studentAuthMiddleware, validate(pushSchemas.unsubscribeSchema), pushController.student.unsubscribe);
+router.post("/push/test", studentAuthMiddleware, pushController.student.test);
 
 router.post("/create", async (req, res, next) => {
   const { error } = studentSchema.validate(req.body);

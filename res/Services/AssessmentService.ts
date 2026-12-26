@@ -3,6 +3,7 @@ const { schoolMediaUrl } = require("../controller/public/publicController");
 const { getEnrolledClassId } = require("../util/enrolledClass");
 const { resolveBranding, effectiveCampusId } = require("../util/campusBranding");
 const { automaticRemark, effectiveRemark } = require("../util/remarkRules");
+const PushService = require("./PushService");
 const {
     resumptionDateFor,
     loadSessionSummary,
@@ -819,7 +820,14 @@ export class AssessmentService {
         }
 
         // 5. Save snapshot in a transaction
-        return prisma.$transaction(async (tx) => {
+        // Who gets a pop-up (phone or computer alerts) once it has committed. Filled inside the
+        // transaction, used only after it: a pop-up for something that rolled back would be a lie.
+        const publishedStudentIds: number[] = [];
+        const lowGradeAlerts: Array<{ parentId: number; studentId: number; type: string; message: string }> = [];
+
+        const outcome = await prisma.$transaction(async (tx) => {
+            publishedStudentIds.length = 0;
+            lowGradeAlerts.length = 0;
 
             // The publication record: created by the first scope to be published,
             // filled in by the others. Two scopes approved at the same moment can
@@ -881,6 +889,7 @@ export class AssessmentService {
                     type: "result_published"
                 }))
             });
+            for (const row of rowsToWrite) publishedStudentIds.push(row.studentId);
 
             // Delete the legacy submission after publishing (it's been approved).
             // A scoped publication belongs to the class-teacher workflow, whose
@@ -912,14 +921,14 @@ export class AssessmentService {
                 });
 
                 if (linkedStudents.length > 0) {
-                    await tx.parentAlert.createMany({
-                        data: linkedStudents.map((s) => ({
-                            parentId: s.parentId as number,
-                            studentId: s.id,
-                            type: "low_grade",
-                            message: `${s.name} ${s.surname} scored below the pass mark in ${subject.name}`
-                        }))
-                    });
+                    const alertRows = linkedStudents.map((s) => ({
+                        parentId: s.parentId as number,
+                        studentId: s.id,
+                        type: "low_grade",
+                        message: `${s.name} ${s.surname} scored below the pass mark in ${subject.name}`
+                    }));
+                    await tx.parentAlert.createMany({ data: alertRows });
+                    lowGradeAlerts.push(...alertRows);
                 }
             }
 
@@ -933,6 +942,31 @@ export class AssessmentService {
                 totalStudents: rowsToWrite.length
             };
         }, { timeout: 20000 });
+
+        // The transaction has committed: now the pop-ups. Not awaited and unable to throw, so the
+        // publication can never fail, or wait, because of one. A student gets one "Results published" row
+        // per subject within seconds, so repeats within five minutes are folded into one pop-up. Because
+        // the first subject's pop-up stands for all of them, its text must not name a subject (the bell
+        // rows above still do).
+        try {
+            if (publishedStudentIds.length > 0) {
+                const sent = PushService.notifyUsers("student", publishedStudentIds, {
+                    title: "Results published",
+                    body: "Your results have been published. Open Qalox to see them.",
+                    url: "/student/check-result",
+                    tag: "results-published"
+                }, { collapseSeconds: 300 });
+                if (sent && typeof sent.catch === "function") sent.catch(() => {});
+            }
+            if (lowGradeAlerts.length > 0) {
+                const sent = PushService.notifyParentAlerts(lowGradeAlerts);
+                if (sent && typeof sent.catch === "function") sent.catch(() => {});
+            }
+        } catch (err) {
+            // A pop-up is only a bonus: the results are published.
+        }
+
+        return outcome;
     }
 
     async unpublishResults(publishedResultId: number, schoolId: number, adminId?: number, classScope: Record<string, unknown> = {}) {
