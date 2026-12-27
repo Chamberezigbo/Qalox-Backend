@@ -3,7 +3,7 @@
 // (b) send the right message to the right person, and (c) never break, delay or fail what triggered it.
 // PushService itself is only spied on here (see push-service.test.js for what it does with a call).
 const mockPrisma = {
-  school: { findUnique: jest.fn() },
+  school: { findUnique: jest.fn(), update: jest.fn() },
   staff: { findFirst: jest.fn() },
   student: { findFirst: jest.fn(), findMany: jest.fn() },
   class: { findFirst: jest.fn() },
@@ -13,14 +13,14 @@ const mockPrisma = {
   chatParticipant: { findFirst: jest.fn(), update: jest.fn() },
   chatMessage: { create: jest.fn() },
   userNotification: { create: jest.fn(), createMany: jest.fn() },
-  parentAlert: { create: jest.fn(), createMany: jest.fn() },
+  parentAlert: { create: jest.fn(), createMany: jest.fn(), findMany: jest.fn() },
   studentFee: { findMany: jest.fn() },
   academicTerm: { findFirst: jest.fn() },
   publishedResult: { findFirst: jest.fn(), create: jest.fn() },
   publishedResultRow: { createMany: jest.fn(), findMany: jest.fn() },
   resultSubmission: { deleteMany: jest.fn() },
   subject: { findFirst: jest.fn() },
-  attendance: { upsert: jest.fn() },
+  attendance: { upsert: jest.fn(), findMany: jest.fn() },
   $transaction: jest.fn(),
 };
 jest.mock("../util/prisma", () => mockPrisma);
@@ -31,6 +31,7 @@ jest.mock("../Services/BulkSmsService", () => ({ sendSms: jest.fn() }));
 jest.mock("../controller/public/publicController", () => ({ schoolMediaUrl: jest.fn() }));
 
 const PushService = require("../Services/PushService");
+const bulkSms = require("../Services/BulkSmsService");
 const { createNotification } = require("../util/notify");
 const chat = require("../Services/ChatService");
 const { notifyNewFees } = require("../Services/FeeNotifyService");
@@ -41,12 +42,17 @@ let notifyUser;
 let notifyUsers;
 let notifyParentAlerts;
 
+afterAll(() => {
+  delete process.env.PUSH_SHOW_DETAILS;
+});
+
 /** Lets a promise that nobody waits for settle, so an unhandled rejection would show up inside the test. */
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 beforeEach(() => {
   jest.resetAllMocks();
   jest.restoreAllMocks();
+  delete process.env.PUSH_SHOW_DETAILS;
   chat._resetRateLimit();
   notifyUser = jest.spyOn(PushService, "notifyUser").mockResolvedValue(1);
   notifyUsers = jest.spyOn(PushService, "notifyUsers").mockResolvedValue(1);
@@ -62,11 +68,20 @@ describe("a bell notification (createNotification)", () => {
     mockPrisma.userNotification.create.mockResolvedValue({});
   });
 
-  it("saves the notification, then sends a pop-up with its title and message that opens its own page", async () => {
+  it("saves the notification (with its full message), then sends a pop-up that opens its own page", async () => {
     await createNotification({ ...base, link: "/staff/assignments/4" });
 
     expect(mockPrisma.userNotification.create).toHaveBeenCalledWith({ data: { ...base, link: "/staff/assignments/4" } });
     expect(notifyUser).toHaveBeenCalledTimes(1);
+    // The message names children and amounts, so the pop-up (readable on a locked phone) carries the title only.
+    expect(notifyUser).toHaveBeenCalledWith("teacher", 3, { title: "New assignment", body: "Open Qalox to see the details.", url: "/staff/assignments/4" });
+  });
+
+  it("puts the message in the pop-up when the school has switched details on (PUSH_SHOW_DETAILS=true)", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
+
+    await createNotification({ ...base, link: "/staff/assignments/4" });
+
     expect(notifyUser).toHaveBeenCalledWith("teacher", 3, { title: "New assignment", body: "Maths is due on Friday", url: "/staff/assignments/4" });
   });
 
@@ -77,7 +92,7 @@ describe("a bell notification (createNotification)", () => {
   ])("opens the %s's home page when the notification has no page of its own", async (recipientType, home) => {
     await createNotification({ ...base, recipientType, recipientId: 9 });
 
-    expect(notifyUser).toHaveBeenCalledWith(recipientType, 9, { title: "New assignment", body: "Maths is due on Friday", url: home });
+    expect(notifyUser).toHaveBeenCalledWith(recipientType, 9, { title: "New assignment", body: "Open Qalox to see the details.", url: home });
   });
 
   it("sends the pop-up only after the notification has been saved", async () => {
@@ -152,7 +167,7 @@ describe("a chat message (ChatService.sendMessage)", () => {
     mockPrisma.chatParticipant.update.mockResolvedValue({});
   });
 
-  it("pops up for the student when a teacher writes to them: sender's name, the text, the conversation, high urgency", async () => {
+  it("pops up for the student when a teacher writes to them: that there is a message, not who or what, the conversation, high urgency", async () => {
     world();
     mockPrisma.chatParticipant.findFirst.mockResolvedValue(thread(teacher, pupil, 12));
 
@@ -162,12 +177,28 @@ describe("a chat message (ChatService.sendMessage)", () => {
     expect(notifyUser).toHaveBeenCalledWith(
       "student",
       40,
+      { title: "New message", body: "Open Qalox to read it.", url: "/student/messages?c=12", tag: "chat-12", renotify: true },
+      { urgency: "high" },
+    );
+  });
+
+  it("shows the sender's name and the text when the school has switched details on (PUSH_SHOW_DETAILS=true)", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
+    world();
+    mockPrisma.chatParticipant.findFirst.mockResolvedValue(thread(teacher, pupil, 12));
+
+    await chat.sendMessage(teacher, 12, { body: "  Bring your notebook  " });
+
+    expect(notifyUser).toHaveBeenCalledWith(
+      "student",
+      40,
       { title: "Staff 3", body: "Bring your notebook", url: "/student/messages?c=12", tag: "chat-12", renotify: true },
       { urgency: "high" },
     );
   });
 
-  it("pops up for the teacher when a student writes to them, under the student's full name", async () => {
+  it("pops up for the teacher when a student writes to them, under the student's full name (details on)", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
     world();
     mockPrisma.chatParticipant.findFirst.mockResolvedValue(thread(pupil, teacher, 12));
     mockPrisma.chatMessage.create.mockResolvedValue({ id: 11, body: "x", sentAt: new Date(), senderType: "STUDENT", senderId: 40, attachmentKey: null });
@@ -191,7 +222,8 @@ describe("a chat message (ChatService.sendMessage)", () => {
     expect(notifyUser).toHaveBeenCalledWith("teacher", 4, expect.objectContaining({ url: "/staff/messages?c=5", tag: "chat-5" }), { urgency: "high" });
   });
 
-  it("shows the file's name for a message that is only an attachment", async () => {
+  it("shows the file's name for a message that is only an attachment (details on)", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
     world();
     mockPrisma.chatParticipant.findFirst.mockResolvedValue(thread(teacher, pupil, 12));
 
@@ -296,6 +328,7 @@ describe("published results (AssessmentService.publishResults)", () => {
     mockPrisma.userNotification.createMany.mockResolvedValue({ count: rows.length });
     mockPrisma.resultSubmission.deleteMany.mockResolvedValue({ count: 0 });
     mockPrisma.parentAlert.createMany.mockResolvedValue({ count: 0 });
+    mockPrisma.parentAlert.findMany.mockResolvedValue([]);
     mockPrisma.student.findMany.mockResolvedValue([]);
     mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
     return service;
@@ -354,7 +387,71 @@ describe("published results (AssessmentService.publishResults)", () => {
     expect(notifyParentAlerts).toHaveBeenCalledWith([lowGradeAlert]);
   });
 
-  it("sends no parent pop-up when nobody scored under the pass mark, or the low scorers have no linked parent", async () => {
+  const passAlert = { parentId: 5, studentId: 11, type: "result_published", message: "New results have been published for Ada Obi." };
+
+  it("also tells the parent of a student who PASSED, in their alerts and with a pop-up (before, only a failing score got one)", async () => {
+    const service = setup([row(11, 70), row(12, 30)]);
+    mockPrisma.student.findMany.mockResolvedValue([
+      { id: 11, parentId: 5, name: "Ada", surname: "Obi" },
+      { id: 12, parentId: 7, name: "Bola", surname: "Ojo" },
+    ]);
+
+    await service.publishResults(PUBLISH);
+
+    expect(mockPrisma.parentAlert.createMany).toHaveBeenCalledWith({ data: [passAlert, lowGradeAlert] });
+    expect(notifyParentAlerts).toHaveBeenCalledTimes(1);
+    expect(notifyParentAlerts).toHaveBeenCalledWith([passAlert, lowGradeAlert]);
+  });
+
+  it("counts exactly 40 as a pass", async () => {
+    const service = setup([row(11, 40), row(12, 39)]);
+    mockPrisma.student.findMany.mockResolvedValue([
+      { id: 11, parentId: 5, name: "Ada", surname: "Obi" },
+      { id: 12, parentId: 7, name: "Bola", surname: "Ojo" },
+    ]);
+
+    await service.publishResults(PUBLISH);
+
+    expect(mockPrisma.parentAlert.createMany.mock.calls[0][0].data.map((a) => [a.studentId, a.type])).toEqual([[11, "result_published"], [12, "low_grade"]]);
+  });
+
+  it("does not tell a parent about the same child twice in one burst (a class is published subject by subject)", async () => {
+    const service = setup([row(11, 70)]);
+    mockPrisma.student.findMany.mockResolvedValue([{ id: 11, parentId: 5, name: "Ada", surname: "Obi" }]);
+    mockPrisma.parentAlert.findMany.mockResolvedValue([{ studentId: 11 }]); // told a minute ago, for another subject
+
+    await service.publishResults(PUBLISH);
+
+    const where = mockPrisma.parentAlert.findMany.mock.calls[0][0].where;
+    expect(where).toMatchObject({ type: "result_published", studentId: { in: [11] } });
+    expect(Date.now() - where.createdAt.gte.getTime()).toBeGreaterThan(9 * 60 * 1000);
+    expect(Date.now() - where.createdAt.gte.getTime()).toBeLessThan(11 * 60 * 1000);
+    expect(mockPrisma.parentAlert.createMany).not.toHaveBeenCalled();
+    expect(notifyParentAlerts).not.toHaveBeenCalled();
+  });
+
+  it("still sends a low-grade alert for every failed subject, even right after a 'results published' alert", async () => {
+    const service = setup([row(12, 30)]);
+    mockPrisma.student.findMany.mockResolvedValue([{ id: 12, parentId: 7, name: "Bola", surname: "Ojo" }]);
+    mockPrisma.parentAlert.findMany.mockResolvedValue([{ studentId: 12 }]);
+
+    await service.publishResults(PUBLISH);
+
+    expect(mockPrisma.parentAlert.createMany).toHaveBeenCalledWith({ data: [lowGradeAlert] });
+  });
+
+  it("says nothing to a parent about a student who has no recorded score (it is not a 0)", async () => {
+    const noScore = { studentId: 13, position: 3, scores: { Maths: { caTotal: 0, examTotal: 0, subjectTotal: 0, grade: "F", hasScores: false } } };
+    const service = setup([row(11, 70), noScore]);
+    mockPrisma.student.findMany.mockResolvedValue([{ id: 11, parentId: 5, name: "Ada", surname: "Obi" }]);
+
+    await service.publishResults(PUBLISH);
+
+    expect(mockPrisma.student.findMany.mock.calls[0][0].where.id).toEqual({ in: [11] });
+    expect(mockPrisma.parentAlert.createMany).toHaveBeenCalledWith({ data: [passAlert] });
+  });
+
+  it("sends no parent pop-up when no student who has a score has a linked parent", async () => {
     await setup([row(11, 70), row(12, 65)]).publishResults(PUBLISH);
     await setup([row(11, 70), row(12, 20)]).publishResults({ ...PUBLISH, classId: 9 });
     expect(notifyParentAlerts).not.toHaveBeenCalled();
@@ -492,6 +589,7 @@ describe("an absence (AttendanceService.markAttendance)", () => {
     mockPrisma.class.findFirst.mockResolvedValue({ staffId: 3 });
     mockPrisma.student.findMany.mockResolvedValue(students);
     mockPrisma.attendance.upsert.mockResolvedValue({});
+    mockPrisma.attendance.findMany.mockResolvedValue([]); // nobody was marked yet
     mockPrisma.parentAlert.create.mockResolvedValue({});
     mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
   });
@@ -504,6 +602,72 @@ describe("an absence (AttendanceService.markAttendance)", () => {
     expect(saved).toEqual([{ parentId: 7, studentId: 11, type: "absence", message: "Ada Obi was marked absent on 2026-12-01" }]);
     expect(notifyParentAlerts).toHaveBeenCalledTimes(1);
     expect(notifyParentAlerts).toHaveBeenCalledWith(saved);
+  });
+
+  it("does not alert a parent again when the register is saved again with the child still absent", async () => {
+    mockPrisma.attendance.findMany.mockResolvedValue([{ studentId: 11, status: "absent" }]); // saved earlier today
+
+    await new AttendanceService().markAttendance(MARK([absent(11), absent(13)]));
+
+    const saved = mockPrisma.parentAlert.create.mock.calls.map((call) => call[0].data);
+    expect(saved.map((alert) => alert.studentId)).toEqual([13]); // only the child who is NEWLY absent
+    expect(notifyParentAlerts).toHaveBeenCalledTimes(1);
+    expect(notifyParentAlerts).toHaveBeenCalledWith(saved);
+  });
+
+  it("sends nothing at all when every absent child was already absent", async () => {
+    mockPrisma.attendance.findMany.mockResolvedValue([{ studentId: 11, status: "absent" }, { studentId: 13, status: "absent" }]);
+
+    const result = await new AttendanceService().markAttendance(MARK([absent(11), absent(13)]));
+
+    expect(result).toEqual({ marked: 2, skipped: 0 }); // the register itself is still saved
+    expect(mockPrisma.attendance.upsert).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.parentAlert.create).not.toHaveBeenCalled();
+    expect(notifyParentAlerts).not.toHaveBeenCalled();
+  });
+
+  it("alerts when a child who was present or late is marked absent: that is a new absence", async () => {
+    mockPrisma.attendance.findMany.mockResolvedValue([{ studentId: 11, status: "present" }, { studentId: 13, status: "late" }]);
+
+    await new AttendanceService().markAttendance(MARK([absent(11), absent(13)]));
+
+    expect(mockPrisma.parentAlert.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads who was already absent BEFORE it overwrites the register, for this date and these children only", async () => {
+    const order = [];
+    mockPrisma.attendance.findMany.mockImplementation(async () => { order.push("read"); return []; });
+    mockPrisma.attendance.upsert.mockImplementation(async () => { order.push("write"); return {}; });
+
+    await new AttendanceService().markAttendance(MARK([absent(11), absent(13)]));
+
+    expect(order[0]).toBe("read");
+    expect(mockPrisma.attendance.findMany.mock.calls[0][0].where).toEqual({ date: new Date("2026-12-01T00:00:00.000Z"), studentId: { in: [11, 13] } });
+  });
+
+  describe("the guardian's absence SMS follows the same rule", () => {
+    beforeEach(() => {
+      mockPrisma.student.findMany.mockResolvedValue(students.map((student) => ({ ...student, guardianNumber: "08031234567" })));
+      mockPrisma.school.findUnique.mockResolvedValue({ name: "Qalox High", prefix: "QH", smsUsedThisTerm: 0, smsQuotaOverride: 100 });
+      mockPrisma.school.update.mockResolvedValue({});
+      bulkSms.sendSms.mockResolvedValue({ success: true, totalSent: 1 });
+    });
+
+    it("texts the guardian of a newly absent child", async () => {
+      await new AttendanceService().markAttendance(MARK([absent(11)]));
+
+      expect(bulkSms.sendSms).toHaveBeenCalledTimes(1);
+      expect(bulkSms.sendSms.mock.calls[0][0].message).toBe("Qalox High: Ada Obi was marked absent on 2026-12-01.");
+    });
+
+    it("does not text again (and spend an SMS) when the register is saved again with the child still absent", async () => {
+      mockPrisma.attendance.findMany.mockResolvedValue([{ studentId: 11, status: "absent" }]);
+
+      await new AttendanceService().markAttendance(MARK([absent(11), absent(13)]));
+
+      expect(bulkSms.sendSms).toHaveBeenCalledTimes(1);
+      expect(bulkSms.sendSms.mock.calls[0][0].message).toContain("Dayo Bello");
+    });
   });
 
   it("gives a parent of two absent children both alerts, in one call", async () => {

@@ -61,7 +61,12 @@ const PARENT_ALERT_TITLES = new Map([
   ["absence", "Absence alert"],
   ["low_grade", "Low grade alert"],
   ["fee_reminder", "School fee reminder"],
+  ["result_published", "Results published"],
+  ["payment", "Payment received"],
 ]);
+
+// Pop-ups of one kind that reach the same parent within this long are shown as one.
+const PARENT_ALERT_FOLD_SECONDS = 5 * 60;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -414,21 +419,43 @@ function sanitisePayload(recipientType, payload) {
   return message;
 }
 
-/** The pop-up for a chat message: the sender's name, what they wrote, and the conversation to open. */
+// What a pop-up may say. Anybody holding a locked phone can read a pop-up, so by default it only says
+// what KIND of thing happened ("Absence alert", "New message") and sends the person into Qalox for the
+// rest: no child's name, no amount, nothing anybody typed. A school that would rather have the full
+// text on the lock screen sets PUSH_SHOW_DETAILS=true. (A notice from the school is the exception: it
+// is written for everybody it goes to, so it is shown as written.)
+const PRIVATE_BODY = "Open Qalox to see the details.";
+const PRIVATE_CHAT_BODY = "Open Qalox to read it.";
+
+const showDetails = () => clean(process.env.PUSH_SHOW_DETAILS).toLowerCase() === "true";
+
+/** The text for a pop-up's body: `text` itself when details are switched on, otherwise a neutral line. */
+const privateBody = (text) => (showDetails() ? text : PRIVATE_BODY);
+
+/** The pop-up for a chat message: who it is from and what it says (or just that there is one) and the conversation to open. */
 function chatPayload({ recipientType, conversationId, senderName, text, attachmentName }) {
   const home = recipientType === "teacher" ? "/staff/messages" : "/student/messages";
+  const detailed = showDetails();
   return {
-    title: senderName || "New message",
-    body: text || attachmentName || "Sent you a message",
+    title: (detailed && senderName) || "New message",
+    body: detailed ? text || attachmentName || "Sent you a message" : PRIVATE_CHAT_BODY,
     url: `${home}?c=${conversationId}`,
     tag: `chat-${conversationId}`,
     renotify: true,
   };
 }
 
-/** The pop-up for a parent alert (absence, low grade, fee reminder): the alert's own message. */
+/**
+ * The pop-up for a parent alert (absence, low grade, fee reminder, published results, payment): the kind
+ * of alert as its title and, when details are on, the alert's own message. Alerts come in bursts (a
+ * whole class's results, a fee for two children) and, with the text private, would look identical, so
+ * they carry a tag per kind and a parent sees one pop-up of each kind (see notifyParentAlerts).
+ */
 function parentAlertPayload(type, message) {
-  return { title: PARENT_ALERT_TITLES.get(type) || "Qalox", body: message, url: roleHomeUrl("parent") };
+  const detailed = showDetails();
+  const payload = { title: PARENT_ALERT_TITLES.get(type) || "Qalox", body: privateBody(message), url: roleHomeUrl("parent") };
+  if (type === "result_published" || !detailed) payload.tag = `parent-${String(type || "alert")}`;
+  return payload;
 }
 
 // ---------------------------------------------------------------------------
@@ -643,7 +670,9 @@ function notifyUser(recipientType, id, payload, options) {
 
 /**
  * Pop-ups for parent alerts. Each alert has its own message, so this takes [{ parentId, type, message }]
- * and still looks the devices up in one go. Resolves to the number of devices reached; never rejects.
+ * and still looks the devices up in one go. Alerts of one kind for the same parent within five minutes
+ * (two children absent, a class's results) show as one pop-up: the alerts themselves are all saved.
+ * Resolves to the number of devices reached; never rejects.
  */
 function notifyParentAlerts(alerts) {
   return safely(() => {
@@ -651,9 +680,10 @@ function notifyParentAlerts(alerts) {
     for (const alert of Array.isArray(alerts) ? alerts : []) {
       const id = positiveInt(alert && alert.parentId);
       if (!id) continue;
-      targets.push({ id, json: JSON.stringify(sanitisePayload("parent", parentAlertPayload(alert.type, alert.message))) });
+      const message = sanitisePayload("parent", parentAlertPayload(alert.type, alert.message));
+      targets.push({ id, json: JSON.stringify(message), tag: message.tag });
     }
-    return deliver("parent", targets, { urgency: "normal" });
+    return deliver("parent", targets, { urgency: "normal", collapseSeconds: PARENT_ALERT_FOLD_SECONDS });
   });
 }
 
@@ -702,6 +732,8 @@ module.exports = {
   notifyParentAlerts,
   sanitisePayload,
   roleHomeUrl,
+  showDetails,
+  privateBody,
   parentAlertPayload,
   chatPayload,
   _reset,

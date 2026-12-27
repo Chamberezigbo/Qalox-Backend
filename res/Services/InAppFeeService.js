@@ -4,6 +4,7 @@ const logger = require("../config/logger");
 const flutterwave = require("./FlutterwaveService");
 const { AppError } = require("../util/AppError");
 const { createNotification } = require("../util/notify");
+const PushService = require("./PushService");
 const { generateReceiptNo } = require("../util/receiptNo");
 const { serviceChargeRate, computeBreakdown, amountProblem } = require("../util/feeCharge");
 const { claimFeePayment, applyFeePayment } = require("../util/applyFeePayment");
@@ -278,6 +279,23 @@ async function notifyPaid(payment) {
       message: `Your payment of ${naira(payment.amount)} was received (receipt ${payment.receiptNo}).`,
       type: "success", link: "/student/pay-school-fee",
     });
+  }
+  if (payment.payerType === "parent" && payment.payerId) {
+    // The parent who paid is told as well: they get an alert in their bell (parents have their own
+    // alerts, not notifications) and, if they switched pop-ups on, a pop-up.
+    const alert = {
+      parentId: payment.payerId,
+      studentId: fee.studentId,
+      type: "payment",
+      message: `Your payment of ${naira(payment.amount)} for ${who} was received (receipt ${payment.receiptNo}).`,
+    };
+    await prisma.parentAlert.create({ data: alert });
+    try {
+      const sent = PushService.notifyParentAlerts([alert]);
+      if (sent && typeof sent.catch === "function") sent.catch(() => {});
+    } catch (err) {
+      /* a pop-up is only a bonus: the payment is credited and the alert saved */
+    }
   }
 }
 

@@ -4,14 +4,16 @@ const PushService = require("../Services/PushService");
 
 /**
  * The pop-up that goes with a bell notification, for a phone or computer the person switched alerts on
- * for. It opens the notification's own page, or the person's home page when it has none. Not awaited and
- * unable to throw: the notification is already saved, and a pop-up is only a bonus.
+ * for. It opens the notification's own page, or the person's home page when it has none. Its text is the
+ * notification's title; the message (which names children and amounts) stays in the bell unless the
+ * school asked for details on the lock screen (see PushService.privateBody). Not awaited and unable to
+ * throw: the notification is already saved, and a pop-up is only a bonus.
  */
 const popUp = (recipientType, recipientId, { title, message, link }) => {
   try {
     const sent = PushService.notifyUser(recipientType, recipientId, {
       title,
-      body: message,
+      body: PushService.privateBody(message),
       url: link || PushService.roleHomeUrl(recipientType),
     });
     if (sent && typeof sent.catch === "function") sent.catch(() => {});

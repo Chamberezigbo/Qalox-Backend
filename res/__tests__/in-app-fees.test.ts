@@ -7,6 +7,7 @@ jest.mock("../util/prisma", () => ({
   studentFee: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
   payment: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn(), count: jest.fn() },
   admin: { findMany: jest.fn() },
+  parentAlert: { create: jest.fn() },
   $transaction: jest.fn(),
 }));
 jest.mock("../config/logger", () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
@@ -18,6 +19,7 @@ jest.mock("../util/notify", () => ({ createNotification: jest.fn() }));
 const prismaMock = require("../util/prisma");
 const flw = require("../Services/FlutterwaveService");
 const { createNotification } = require("../util/notify");
+const PushService = require("../Services/PushService");
 const service = require("../Services/InAppFeeService");
 const { computeBreakdown, amountProblem, serviceChargeRate } = require("../util/feeCharge");
 
@@ -129,6 +131,52 @@ describe("fulfil", () => {
     expect(tx.payment.update.mock.calls[0][0].data).toMatchObject({ status: "success", flwTransactionId: "555" });
     expect(tx.studentFee.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { amountPaid: 70000, status: "partial" } });
     expect(createNotification).toHaveBeenCalled();
+  });
+
+  it("tells the PARENT who paid, in their alerts and with a pop-up, with the receipt", async () => {
+    const popUp = jest.spyOn(PushService, "notifyParentAlerts").mockResolvedValue(1);
+    flw.verifyTransaction.mockResolvedValue(verified());
+    const tx = txFor("pending");
+    prismaMock.$transaction.mockImplementation((fn: any) => fn(tx));
+    prismaMock.payment.findUnique.mockResolvedValue({ ...PENDING, payerId: 5 });
+
+    await service.fulfil("FEE-7-abc", { transactionId: 555 });
+
+    const alert = { parentId: 5, studentId: 3, type: "payment", message: expect.stringContaining("RCP-1") };
+    expect(prismaMock.parentAlert.create).toHaveBeenCalledWith({ data: alert });
+    expect(prismaMock.parentAlert.create.mock.calls[0][0].data.message).toContain("Bola Ojo");
+    expect(popUp).toHaveBeenCalledTimes(1);
+    expect(popUp).toHaveBeenCalledWith([expect.objectContaining({ parentId: 5, type: "payment" })]);
+    popUp.mockRestore();
+  });
+
+  it("does not make a parent alert for a payment a student made themselves", async () => {
+    const popUp = jest.spyOn(PushService, "notifyParentAlerts").mockResolvedValue(1);
+    flw.verifyTransaction.mockResolvedValue(verified());
+    const tx = txFor("pending");
+    prismaMock.$transaction.mockImplementation((fn: any) => fn(tx));
+    prismaMock.payment.findUnique.mockResolvedValue({ ...PENDING, payerType: "student", payerId: 3 });
+
+    await service.fulfil("FEE-7-abc", { transactionId: 555 });
+
+    expect(prismaMock.parentAlert.create).not.toHaveBeenCalled();
+    expect(popUp).not.toHaveBeenCalled();
+    popUp.mockRestore();
+  });
+
+  it("still credits the payment when the parent's alert cannot be saved", async () => {
+    const popUp = jest.spyOn(PushService, "notifyParentAlerts").mockResolvedValue(1);
+    flw.verifyTransaction.mockResolvedValue(verified());
+    const tx = txFor("pending");
+    prismaMock.$transaction.mockImplementation((fn: any) => fn(tx));
+    prismaMock.payment.findUnique.mockResolvedValue({ ...PENDING, payerId: 5 });
+    prismaMock.parentAlert.create.mockRejectedValueOnce(new Error("db down"));
+
+    const out = await service.fulfil("FEE-7-abc", { transactionId: 555 });
+
+    expect(out.status).toBe("success");
+    expect(popUp).not.toHaveBeenCalled(); // no alert saved, so no pop-up for it
+    popUp.mockRestore();
   });
 
   it("marks the invoice paid when the balance is cleared", async () => {

@@ -5,6 +5,7 @@ const { getSmsQuotaForSchool } = require("../../util/getSmsQuotaForSchool");
 const { toInternationalFormat } = require("../../util/phoneFormat");
 const { smsSenderIdFromSchoolName } = require("../../util/smsSenderId");
 const campusScope = require("../../util/campusScope");
+const NoticeDelivery = require("../../Services/NoticeDeliveryService");
 
 const CATEGORIES = ["fee", "pta", "event", "general"];
 const RECIPIENT_TYPES = ["all", "parents", "teachers", "students"];
@@ -201,7 +202,11 @@ exports.createBroadcast = async (req, res, next) => {
       },
     });
 
-    logger.info("[CREATE_BROADCAST] Broadcast sent", { broadcastId: broadcast.id, smsSentCount, totalRecipients });
+    // Put the notice in the bell (and, for anybody who switched them on, a pop-up) of the teachers,
+    // students and parents it is for. It cannot throw: whatever happens there, the notice is sent.
+    const inApp = await NoticeDelivery.deliverNotice({ schoolId, recipientType, title, message, broadcastId: broadcast.id, req });
+
+    logger.info("[CREATE_BROADCAST] Broadcast sent", { broadcastId: broadcast.id, smsSentCount, totalRecipients, inApp });
 
     res.status(201).json({
       success: true,
@@ -249,7 +254,8 @@ exports.getBroadcasts = async (req, res, next) => {
         category: b.category,
         sentAt: b.createdAt,
         status: "sent",
-        // No in-app read-tracking yet — meaningful once Parent/Student portals exist
+        // A notice now lands in each recipient's bell (see NoticeDeliveryService), but those rows are
+        // not tied back to the broadcast, so who has read it is not counted yet.
         readCount: 0,
         totalRecipients: b.totalRecipients,
         smsEnabled: b.smsEnabled,

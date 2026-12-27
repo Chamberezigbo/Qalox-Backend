@@ -275,6 +275,16 @@ npx web-push generate-vapid-keys
 
 It prints a public and a private key. Put them in the server's environment (the `.env` file locally, the host's environment settings in production), keep the private key out of Git, then restart the server. All servers behind the same app (and every deploy) must use the same pair.
 
+### What a pop-up shows on a locked screen
+
+Anyone who picks up the phone can read a pop-up, so by default it carries as little as possible: a title such as "New message", "Absence recorded" or "Payment received", and the line "Open Qalox to see the details." (for chat, "Open Qalox to read it."). Names, amounts, scores and chat text stay inside the bell and the chat. One exception: a **school notice** (Admin, Notices) is shown as the school wrote it, because the point of a notice is to be read.
+
+To show the full text on lock screens instead (the sender's name and message for chat, the whole sentence for parent alerts), set an optional fourth variable and restart the server:
+
+| Variable | What it does |
+|---|---|
+| `PUSH_SHOW_DETAILS` | `true` shows the full text of every pop-up. Unset, or anything else, keeps the private default above. |
+
 ### What the server says when it starts
 
 One `[PUSH]` line, printed just before "Server is running on port ..." (both appear within the first moments after start). It names settings, never values.
@@ -306,6 +316,8 @@ For example, with a teacher's token: `GET /api/teacher/push/config`. If it says 
 - **A device's own keys** must have the exact shape browsers make (RFC 8291): `p256dh` is 65 bytes starting with 4 (87 characters) and `auth` is 16 bytes (22 characters), both URL-safe base64 without padding. Anything else is refused with a 400.
 - **Only the browsers' own push services** are accepted as a device address (Chrome and Android: `fcm.googleapis.com`; Firefox: `push.services.mozilla.com`; Safari: `push.apple.com`; Edge: `notify.windows.com`). Anything else is refused with a 400, because the server calls that address.
 - **HTTPS.** Browsers only offer pop-ups on `https://` pages (and `localhost`). iPhone and iPad only after Qalox is added to the Home Screen.
+- **School notices.** Sending a notice from Admin, Notices (to everyone, parents, teachers or students) also puts it in the bell of each person it is addressed to, and sends a pop-up to those who have pop-ups on. Teachers and students get a normal bell entry; a parent gets one alert per parent (not one per child), filed under their first child. The "read" counts on the Notices page stay at 0, because the bell entries are not tied back to the notice. If saving the bell entries for one group fails, the notice itself is still sent and that group simply gets no pop-up.
+- **Parent alerts.** Besides absence, low-grade and fee-reminder alerts, a parent now gets "Results published" (once per child per 10 minutes, for a child who has scores) and "Payment received" (when the parent paid online). Saving the register again while a child is still marked absent does not repeat the absence alert, the pop-up or the SMS.
 - **Devices that are gone** (app removed, permission revoked) are forgotten automatically the first time a push service says so.
 - **A school locked for non-payment** blocks every change by admins and teachers, including switching pop-ups on or off and the test button (they get a 402), until it is paid. Students and parents are not affected. Pop-ups already switched on keep arriving.
 

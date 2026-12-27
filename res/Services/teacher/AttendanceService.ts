@@ -53,9 +53,22 @@ export class AttendanceService {
         // Parents to give a pop-up to once the register has committed. Filled inside the transaction,
         // used only after it: a pop-up for an alert that rolled back would be a lie.
         const absenceAlerts: Array<{ parentId: number; studentId: number; type: string; message: string }> = [];
+        // The children who went from "not absent" to "absent" in THIS save. A register is saved again
+        // whenever the teacher corrects one line, and the child who was already absent must not make the
+        // parent's phone ring (or cost an SMS) a second time.
+        const newlyAbsentIds = new Set<number>();
 
         await prisma.$transaction(async (tx) => {
             absenceAlerts.length = 0;
+            newlyAbsentIds.clear();
+
+            // Who was already marked absent on this date, read BEFORE the register is overwritten.
+            const before = await tx.attendance.findMany({
+                where: { date: day, studentId: { in: toMark.map(r => r.studentId) } },
+                select: { studentId: true, status: true },
+            });
+            const alreadyAbsent = new Set((before ?? []).filter(b => b.status === "absent").map(b => b.studentId));
+
             for (const r of toMark) {
                 await tx.attendance.upsert({
                     where: { studentId_date: { studentId: r.studentId, date: day } },
@@ -64,8 +77,9 @@ export class AttendanceService {
                 });
             }
 
-            // Child Performance Alerts: notify a linked parent when their child is marked absent.
-            const newlyAbsent = toMark.filter(r => r.status === "absent");
+            // Child Performance Alerts: notify a linked parent when their child is newly marked absent.
+            const newlyAbsent = toMark.filter(r => r.status === "absent" && !alreadyAbsent.has(r.studentId));
+            newlyAbsent.forEach(r => newlyAbsentIds.add(r.studentId));
             for (const r of newlyAbsent) {
                 const student = validById.get(r.studentId)!;
                 if (!student.parentId) continue;
@@ -96,7 +110,7 @@ export class AttendanceService {
         // transaction open, and an SMS failure must never roll back attendance
         // that's already been recorded). Never lets a quota/provider problem
         // fail the attendance-marking response itself.
-        await this.sendAbsenceSms(schoolId, date, toMark, validById);
+        await this.sendAbsenceSms(schoolId, date, toMark.filter(r => newlyAbsentIds.has(r.studentId)), validById);
 
         return { marked: toMark.length, skipped: records.length - toMark.length };
     }

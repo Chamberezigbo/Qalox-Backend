@@ -13,7 +13,7 @@ const logger = require("../config/logger");
 const webpush = require("web-push");
 const push = require("../Services/PushService");
 
-const ENV_NAMES = ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "SCHOOL_PORTAL_URL"];
+const ENV_NAMES = ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "SCHOOL_PORTAL_URL", "PUSH_SHOW_DETAILS"];
 const savedEnv = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
 
 /** A brand-new throwaway P-256 key pair in the form web-push wants (URL-safe base64). */
@@ -543,21 +543,66 @@ describe("the pop-ups the app builds", () => {
     expect(push.parentAlertPayload("absence", "Ada was absent").title).toBe("Absence alert");
     expect(push.parentAlertPayload("low_grade", "m").title).toBe("Low grade alert");
     expect(push.parentAlertPayload("fee_reminder", "m").title).toBe("School fee reminder");
+    expect(push.parentAlertPayload("result_published", "m").title).toBe("Results published");
+    expect(push.parentAlertPayload("payment", "m").title).toBe("Payment received");
     expect(push.parentAlertPayload("general", "m").title).toBe("Qalox");
     expect(push.parentAlertPayload("constructor", "m").title).toBe("Qalox");
     expect(push.parentAlertPayload(undefined, "m").title).toBe("Qalox");
-    expect(push.parentAlertPayload("absence", "Ada was absent")).toMatchObject({ body: "Ada was absent", url: "/parent/dashboard" });
-    expect(push.parentAlertPayload("absence", "m")).not.toHaveProperty("tag");
+  });
+
+  // What a locked phone shows. The text of an alert names a child, a score or an amount: it stays in
+  // the bell, and the pop-up only says what kind of thing happened.
+  describe("what a pop-up shows on a locked screen", () => {
+    const absence = "Ada Obi was marked absent on 2026-12-01";
+
+    it("keeps a parent alert's details out of the pop-up, and tags it by kind so a burst shows once", () => {
+      expect(push.parentAlertPayload("absence", absence)).toEqual({
+        title: "Absence alert", body: "Open Qalox to see the details.", url: "/parent/dashboard", tag: "parent-absence",
+      });
+      expect(push.parentAlertPayload(undefined, "m")).toMatchObject({ tag: "parent-alert" });
+    });
+
+    it("puts a parent alert's own text back, untagged, when the school switches details on (PUSH_SHOW_DETAILS=true)", () => {
+      process.env.PUSH_SHOW_DETAILS = "true";
+      expect(push.parentAlertPayload("absence", absence)).toEqual({ title: "Absence alert", body: absence, url: "/parent/dashboard" });
+      process.env.PUSH_SHOW_DETAILS = "  TRUE ";
+      expect(push.showDetails()).toBe(true);
+    });
+
+    it.each(["", "false", "yes", "1"])("treats PUSH_SHOW_DETAILS=%j as off: only the word true switches it on", (value) => {
+      process.env.PUSH_SHOW_DETAILS = value;
+      expect(push.showDetails()).toBe(false);
+      expect(push.privateBody("Ada Obi paid ₦5,000")).toBe("Open Qalox to see the details.");
+    });
+
+    it("always tags a published-results alert, so a class's results make one pop-up whatever the setting", () => {
+      expect(push.parentAlertPayload("result_published", "m")).toMatchObject({ tag: "parent-result_published" });
+      process.env.PUSH_SHOW_DETAILS = "true";
+      expect(push.parentAlertPayload("result_published", "New results have been published for Ada Obi.")).toMatchObject({
+        body: "New results have been published for Ada Obi.", tag: "parent-result_published",
+      });
+    });
+
+    it("does not show who wrote a chat message or what they wrote", () => {
+      expect(push.chatPayload({ recipientType: "teacher", conversationId: 12, senderName: "Ada Obi", text: "I need to tell you something private" })).toEqual({
+        title: "New message", body: "Open Qalox to read it.", url: "/staff/messages?c=12", tag: "chat-12", renotify: true,
+      });
+      expect(push.chatPayload({ recipientType: "student", conversationId: 3, senderName: "Mr Eze", text: "", attachmentName: "marks.pdf" })).toMatchObject({
+        title: "New message", body: "Open Qalox to read it.",
+      });
+    });
   });
 
   it("builds a chat pop-up that opens the conversation for a teacher or a student", () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
     expect(push.chatPayload({ recipientType: "teacher", conversationId: 12, senderName: "Ada Obi", text: "Hello" })).toEqual({
       title: "Ada Obi", body: "Hello", url: "/staff/messages?c=12", tag: "chat-12", renotify: true,
     });
     expect(push.chatPayload({ recipientType: "student", conversationId: 12, senderName: "Mr Eze", text: "Hi" }).url).toBe("/student/messages?c=12");
   });
 
-  it("shows the attachment's name when a chat message has no text", () => {
+  it("shows the attachment's name when a chat message has no text (details on)", () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
     expect(push.chatPayload({ recipientType: "student", conversationId: 3, senderName: "Mr Eze", text: "", attachmentName: "notes.pdf" }).body).toBe("notes.pdf");
     expect(push.chatPayload({ recipientType: "student", conversationId: 3, senderName: "", text: "" })).toMatchObject({ title: "New message", body: "Sent you a message" });
   });
@@ -985,7 +1030,7 @@ describe("notifyUsers: folding repeats (collapseSeconds)", () => {
 });
 
 describe("notifyParentAlerts", () => {
-  it("sends each alert its own message, with the alert's own title, to that parent's devices", async () => {
+  it("sends each parent a pop-up titled by the kind of alert, with no names or amounts in it, to that parent's devices", async () => {
     prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7), device(2, 8)]);
 
     const sent = await push.notifyParentAlerts([
@@ -997,12 +1042,54 @@ describe("notifyParentAlerts", () => {
     expect(prisma.pushSubscription.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.pushSubscription.findMany.mock.calls[0][0].where).toEqual({ recipientType: "parent", recipientId: { in: [7, 8] } });
     const bySubscription = Object.fromEntries(webpush.sendNotification.mock.calls.map((call) => [call[0].endpoint, JSON.parse(call[1])]));
-    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-1-path"]).toEqual({ title: "Absence alert", body: "Ada Obi was marked absent on 2026-12-01", url: "/parent/dashboard" });
-    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-2-path"]).toEqual({ title: "School fee reminder", body: "New fee: School Fees for Bola: ₦5,000.", url: "/parent/dashboard" });
+    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-1-path"]).toEqual({ title: "Absence alert", body: "Open Qalox to see the details.", url: "/parent/dashboard", tag: "parent-absence" });
+    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-2-path"]).toEqual({ title: "School fee reminder", body: "Open Qalox to see the details.", url: "/parent/dashboard", tag: "parent-fee_reminder" });
     expect(webpush.sendNotification.mock.calls[0][2].urgency).toBe("normal");
+    expect(JSON.stringify(sentBodies())).not.toMatch(/Ada|Bola|5,000/);
   });
 
-  it("gives a parent with two children two separate pop-ups, which do not replace one another", async () => {
+  it("sends each alert its own message when the school has switched details on", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
+    prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7), device(2, 8)]);
+
+    await push.notifyParentAlerts([
+      { parentId: 7, type: "absence", message: "Ada Obi was marked absent on 2026-12-01" },
+      { parentId: 8, type: "fee_reminder", message: "New fee: School Fees for Bola: ₦5,000." },
+    ]);
+
+    const bySubscription = Object.fromEntries(webpush.sendNotification.mock.calls.map((call) => [call[0].endpoint, JSON.parse(call[1])]));
+    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-1-path"]).toEqual({ title: "Absence alert", body: "Ada Obi was marked absent on 2026-12-01", url: "/parent/dashboard" });
+    expect(bySubscription["https://fcm.googleapis.com/fcm/send/device-2-path"]).toEqual({ title: "School fee reminder", body: "New fee: School Fees for Bola: ₦5,000.", url: "/parent/dashboard" });
+  });
+
+  it("gives a parent with two absent children one pop-up (they would read the same), and does not repeat it within five minutes", async () => {
+    prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7)]);
+
+    await push.notifyParentAlerts([
+      { parentId: 7, type: "absence", message: "Ada was absent" },
+      { parentId: 7, type: "absence", message: "Bola was absent" },
+    ]);
+    expect(sentBodies()).toHaveLength(1);
+
+    // A sibling marked absent a minute later, by another teacher: the same pop-up is still on the phone.
+    await push.notifyParentAlerts([{ parentId: 7, type: "absence", message: "Chi was absent" }]);
+    expect(sentBodies()).toHaveLength(1);
+  });
+
+  it("still gives a parent one pop-up of EACH kind, and each parent their own", async () => {
+    prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7), device(2, 8)]);
+
+    await push.notifyParentAlerts([
+      { parentId: 7, type: "absence", message: "a" },
+      { parentId: 7, type: "payment", message: "b" },
+      { parentId: 8, type: "absence", message: "c" },
+    ]);
+
+    expect(sentBodies().map((m) => m.title).sort()).toEqual(["Absence alert", "Absence alert", "Payment received"]);
+  });
+
+  it("gives a parent with two children two separate pop-ups, which do not replace one another, when details are on", async () => {
+    process.env.PUSH_SHOW_DETAILS = "true";
     prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7)]);
 
     await push.notifyParentAlerts([
@@ -1013,6 +1100,17 @@ describe("notifyParentAlerts", () => {
     const messages = sentBodies();
     expect(messages.map((m) => m.body)).toEqual(["Ada was absent", "Bola was absent"]);
     expect(messages.every((m) => !("tag" in m))).toBe(true);
+  });
+
+  it("shows a class's published results once, however many subjects (and children) there are", async () => {
+    prisma.pushSubscription.findMany.mockResolvedValue([device(1, 7)]);
+
+    await push.notifyParentAlerts([
+      { parentId: 7, type: "result_published", message: "New results have been published for Ada Obi." },
+      { parentId: 7, type: "result_published", message: "New results have been published for Bola Obi." },
+    ]);
+
+    expect(sentBodies()).toEqual([{ title: "Results published", body: "Open Qalox to see the details.", url: "/parent/dashboard", tag: "parent-result_published" }]);
   });
 
   it("uses a generic title for a kind of alert it does not know, and skips an alert with no parent", async () => {

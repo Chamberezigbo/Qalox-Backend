@@ -12,6 +12,9 @@ const {
     orderTerms
 } = require("../util/reportCardContext");
 
+// A parent is told "results published" once per child per this long (a class is published subject by subject).
+const RESULT_ALERT_WINDOW_MS = 10 * 60 * 1000;
+
 async function subjectIdsWithRecordedResults({
     classId,
     subjectIds,
@@ -823,11 +826,11 @@ export class AssessmentService {
         // Who gets a pop-up (phone or computer alerts) once it has committed. Filled inside the
         // transaction, used only after it: a pop-up for something that rolled back would be a lie.
         const publishedStudentIds: number[] = [];
-        const lowGradeAlerts: Array<{ parentId: number; studentId: number; type: string; message: string }> = [];
+        const parentAlerts: Array<{ parentId: number; studentId: number; type: string; message: string }> = [];
 
         const outcome = await prisma.$transaction(async (tx) => {
             publishedStudentIds.length = 0;
-            lowGradeAlerts.length = 0;
+            parentAlerts.length = 0;
 
             // The publication record: created by the first scope to be published,
             // filled in by the others. Two scopes approved at the same moment can
@@ -906,29 +909,63 @@ export class AssessmentService {
                 });
             }
 
-            // Child Performance Alerts: notify a linked parent when their
-            // child scores below the pass mark (40, matching this codebase's
-            // own default grading scheme) on a newly-published result.
+            // Child Performance Alerts: tell a linked parent how their child did in a newly-published
+            // result. A score below the pass mark (40, matching this codebase's own default grading
+            // scheme) is a "low_grade" alert; a pass is a plain "result_published" one (so parents also
+            // hear the good news). A student with NO recorded score has no result row above and gets
+            // neither: counting their missing score as 0 would tell a parent their child failed.
             const LOW_GRADE_THRESHOLD = 40;
-            const lowScoringStudentIds = rowsToWrite
-                .filter((row) => (Object.values(row.scores)[0] as { subjectTotal: number }).subjectTotal < LOW_GRADE_THRESHOLD)
-                .map((row) => row.studentId);
+            const totalOf = (row: (typeof rowsToWrite)[number]) => (Object.values(row.scores)[0] as { subjectTotal: number }).subjectTotal;
+            const scoredRows = rowsToWrite.filter((row) => Object.values(row.scores)[0]?.hasScores);
+            const lowScoringStudentIds = new Set(scoredRows.filter((row) => totalOf(row) < LOW_GRADE_THRESHOLD).map((row) => row.studentId));
+            const passingStudentIds = new Set(scoredRows.filter((row) => totalOf(row) >= LOW_GRADE_THRESHOLD).map((row) => row.studentId));
 
-            if (lowScoringStudentIds.length > 0) {
+            if (scoredRows.length > 0) {
                 const linkedStudents = await tx.student.findMany({
-                    where: { id: { in: lowScoringStudentIds }, parentId: { not: null } },
+                    where: { id: { in: scoredRows.map((row) => row.studentId) }, parentId: { not: null } },
                     select: { id: true, parentId: true, name: true, surname: true }
                 });
 
-                if (linkedStudents.length > 0) {
-                    const alertRows = linkedStudents.map((s) => ({
-                        parentId: s.parentId as number,
-                        studentId: s.id,
-                        type: "low_grade",
-                        message: `${s.name} ${s.surname} scored below the pass mark in ${subject.name}`
-                    }));
+                // A class is approved subject by subject, seconds apart: one "results published" alert per
+                // child is enough for that whole burst, so a child who already has one from the last ten
+                // minutes gets no second. (The low-grade alerts name their subject, so each one is kept.)
+                const passingLinked = linkedStudents.filter((s) => passingStudentIds.has(s.id));
+                const recentlyTold = new Set<number>();
+                if (passingLinked.length > 0) {
+                    const recent = await tx.parentAlert.findMany({
+                        where: {
+                            type: "result_published",
+                            studentId: { in: passingLinked.map((s) => s.id) },
+                            createdAt: { gte: new Date(Date.now() - RESULT_ALERT_WINDOW_MS) }
+                        },
+                        select: { studentId: true }
+                    });
+                    (recent ?? []).forEach((alert) => recentlyTold.add(alert.studentId));
+                }
+
+                const alertRows = linkedStudents.flatMap((s) => {
+                    if (lowScoringStudentIds.has(s.id)) {
+                        return [{
+                            parentId: s.parentId as number,
+                            studentId: s.id,
+                            type: "low_grade",
+                            message: `${s.name} ${s.surname} scored below the pass mark in ${subject.name}`
+                        }];
+                    }
+                    if (passingStudentIds.has(s.id) && !recentlyTold.has(s.id)) {
+                        return [{
+                            parentId: s.parentId as number,
+                            studentId: s.id,
+                            type: "result_published",
+                            message: `New results have been published for ${s.name} ${s.surname}.`
+                        }];
+                    }
+                    return [];
+                });
+
+                if (alertRows.length > 0) {
                     await tx.parentAlert.createMany({ data: alertRows });
-                    lowGradeAlerts.push(...alertRows);
+                    parentAlerts.push(...alertRows);
                 }
             }
 
@@ -958,8 +995,8 @@ export class AssessmentService {
                 }, { collapseSeconds: 300 });
                 if (sent && typeof sent.catch === "function") sent.catch(() => {});
             }
-            if (lowGradeAlerts.length > 0) {
-                const sent = PushService.notifyParentAlerts(lowGradeAlerts);
+            if (parentAlerts.length > 0) {
+                const sent = PushService.notifyParentAlerts(parentAlerts);
                 if (sent && typeof sent.catch === "function") sent.catch(() => {});
             }
         } catch (err) {
