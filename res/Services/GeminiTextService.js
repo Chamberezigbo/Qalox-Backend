@@ -132,6 +132,11 @@ async function callGemini(body) {
   const base = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
   const url = `${base}/models/${getModel()}:generateContent?key=${getApiKey()}`;
 
+  // The current model answers 400 "Request contains an invalid argument" to thinkingBudget: 0.
+  // Without it the model thinks as little as it can anyway (checked: no thinking tokens).
+  // Every caller comes through here, so this one line fixes all of them.
+  if (body.generationConfig) delete body.generationConfig.thinkingConfig;
+
   let response;
   try {
     response = await fetch(url, {
