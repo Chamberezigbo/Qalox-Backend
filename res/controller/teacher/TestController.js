@@ -152,7 +152,7 @@ exports.generate = handle(async (req, res) => {
     throw new TestError(400, "The scheme of work for this class and subject couldn't be read. Replace it with a PDF or clearer photos.", "SCHEME_OF_WORK_UNREADABLE");
   }
 
-  const excerpt = GeminiTextService.buildContextExcerpt(scheme.extractedText, topic);
+  const excerpt = GeminiTextService.buildContextExcerpt(scheme.extractedText, topic, { weekRange });
   const estimatedInputTokens = AiCreditService.estimateTokensFromText(excerpt) + 500;
   const estimatedOutputTokens = GeminiTextService.examOutputCeiling(count);
 

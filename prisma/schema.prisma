@@ -2176,7 +2176,12 @@ model LessonNote {
   title          String  @db.VarChar(255)
   topic          String? @db.VarChar(255) // specific topic/week this note covers
   objectivesJson String? @db.Text
-  content        String  @db.LongText // markdown; teacher edits in place after generation
+  content        String  @db.LongText // markdown; teacher edits in place after generation (for a structured note: a generated copy of structuredJson)
+
+  // The note as sections (schema version 2: general information, objectives, materials, steps with
+  // worked examples and teacher/student activities, evaluation, assignment, references), as JSON.
+  // NULL for notes written before it existed: those are still read from `content`.
+  structuredJson String? @db.LongText
 
   // Written as "draft" the moment generation finishes — never auto-published.
   // The teacher's review screen flips it to "final" via an explicit action.

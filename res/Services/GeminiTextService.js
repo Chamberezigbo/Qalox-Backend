@@ -1,4 +1,6 @@
 const logger = require("../config/logger");
+const { buildSchemeWindow } = require("../util/schemeWindow");
+const { weekFromRange } = require("../util/lessonNoteRequest");
 
 /**
  * Text generation grounded in a school's own Scheme of Work.
@@ -20,6 +22,10 @@ const DEFAULT_MODEL = "gemini-2.0-flash";
 const REQUEST_TIMEOUT_MS = 60000; // generation is slower than transcription
 
 /**
+ * Output ceiling for revising a lesson note written in the OLD format (one markdown
+ * block). New notes are written and revised by LessonNoteGenerator, which has its own,
+ * larger ceiling because a structured note carries far more.
+ *
  * Also the ceiling AiCreditService reserves against — keep the two in step.
  *
  * This budget covers the model's *thinking* tokens as well as the text it
@@ -29,10 +35,17 @@ const REQUEST_TIMEOUT_MS = 60000; // generation is slower than transcription
  * and therefore unparseable as JSON. Thinking is disabled below and the
  * ceiling raised, so the whole budget goes to the note.
  */
-const LESSON_NOTE_MAX_OUTPUT_TOKENS = 4096;
+const LEGACY_NOTE_MAX_OUTPUT_TOKENS = 4096;
 
-/** How much scheme-of-work text is ever sent as context, in characters. */
-const MAX_CONTEXT_CHARS = 12000;
+/**
+ * How much scheme-of-work text is ever sent as context, in characters.
+ *
+ * A scheme is an outline, usually a few thousand characters, so almost every one now
+ * goes in whole. It was 12000, which cut a longer scheme short and, because the cut
+ * kept the opening, fed the first weeks to a lesson that belonged to a later one.
+ * The extra input is cheap next to the output it steers.
+ */
+const MAX_CONTEXT_CHARS = 30000;
 
 const getApiKey = () => {
   const key = process.env.GEMINI_API_KEY;
@@ -41,6 +54,13 @@ const getApiKey = () => {
 };
 
 const getModel = () => process.env.GEMINI_MODEL || DEFAULT_MODEL;
+
+/**
+ * The model that writes lesson notes. GEMINI_NOTE_MODEL, when set, moves notes to a
+ * different (say, stronger) model while chat, photo reading and test questions stay on
+ * GEMINI_MODEL, with no code change. Unset, notes use GEMINI_MODEL like everything else.
+ */
+const getNoteModel = () => process.env.GEMINI_NOTE_MODEL || getModel();
 
 const LESSON_NOTE_SCHEMA = {
   type: "object",
@@ -53,31 +73,25 @@ const LESSON_NOTE_SCHEMA = {
 };
 
 /**
- * Trims the scheme to the part that matters for this topic.
+ * Trims the scheme to the part that matters for this lesson.
  *
- * Sending the whole term's scheme for a single week's lesson costs input
- * tokens on every generation and buries the relevant section in noise. When a
- * topic is given, the excerpt is centred on where that topic appears; only if
- * it isn't found does this fall back to the opening section.
+ * A scheme that fits is sent whole. A longer one is cut down to a window around the lesson's
+ * week (when it is known), else its sub-topic, else its topic (see schemeWindow.js). Only when
+ * none of them is found does this fall back to the opening section.
  *
  * @param {string} schemeText
  * @param {string} [topic]
+ * @param {{ weekNumber?: number, weekRange?: string, subTopic?: string }} [lesson] the week as a number, or as the
+ *   text a teacher typed ("Week 5"), and the sub-topic, when they are known
  * @returns {string}
  */
-function buildContextExcerpt(schemeText, topic) {
-  const text = (schemeText || "").trim();
-  if (text.length <= MAX_CONTEXT_CHARS) return text;
-
-  if (topic) {
-    const index = text.toLowerCase().indexOf(topic.trim().toLowerCase());
-    if (index !== -1) {
-      // Keep a little before the match so the week/heading above it survives.
-      const start = Math.max(0, index - 1500);
-      return text.slice(start, start + MAX_CONTEXT_CHARS);
-    }
-  }
-
-  return text.slice(0, MAX_CONTEXT_CHARS);
+function buildContextExcerpt(schemeText, topic, { weekNumber, weekRange, subTopic } = {}) {
+  return buildSchemeWindow(schemeText, {
+    weekNumber: weekNumber ?? weekFromRange(weekRange),
+    topic,
+    subTopic,
+    maxChars: MAX_CONTEXT_CHARS,
+  }).text;
 }
 
 /** How much of a chat is handed to the generator, in characters; the newest part wins. */
@@ -102,35 +116,19 @@ function buildTeacherBrief(messages) {
   return text.length > MAX_BRIEF_CHARS ? text.slice(text.length - MAX_BRIEF_CHARS) : text;
 }
 
-const buildLessonNotePrompt = ({ className, subjectName, topic, weekRange, duration, teacherBrief }) => `You are helping a Nigerian secondary school teacher write a lesson note, grounded in their school's own scheme of work.
+// The lesson note's own instructions, schema and checks live in LessonNoteGenerator.js.
 
-Lesson details:
-- Class: ${className}
-- Subject: ${subjectName}
-${topic ? `- Topic: ${topic}` : ""}
-${weekRange ? `- Week(s): ${weekRange}` : ""}
-${duration ? `- Lesson duration: ${duration}` : ""}
-
-Write the lesson note from the scheme of work below. Rules:
-- The scheme of work decides WHAT is covered. Cover only what it actually says for this topic. Do not introduce topics, facts or figures it does not contain.
-- Where the scheme is thin on a point, keep the note thin on it too rather than padding it out.${
-  teacherBrief
-    ? `
-- The teacher's own instructions (their conversation with you, below) decide HOW the lesson is taught: approach, activities, examples, resources, depth and length. Follow them closely and let them shape every section, so the note fits this teacher's class and is not generic. If an instruction asks for content the scheme does not contain, keep to the scheme.`
-    : ""
-}
-- Write for a teacher to deliver in class: clear structure, plain language, practical classroom activities.
-- Use Nigerian examples and context where examples are useful.
-- Structure the content in markdown with these sections: Objectives, Entry Behaviour, Instructional Materials, Presentation (step by step), Evaluation, Summary, Assignment.
-- The objectives array should hold each learning objective as its own short string.
-
-Return only the requested JSON.`;
-
-/** One generateContent call. Throws a readable Error on transport or API failure. */
-async function callGemini(body) {
+/**
+ * One generateContent call. Throws a readable Error on transport or API failure.
+ *
+ * @param {object} body
+ * @param {{ model?: string, timeoutMs?: number }} [options] model overrides GEMINI_MODEL for this
+ *   call; timeoutMs overrides the default for calls that really take longer (a whole lesson note).
+ */
+async function callGemini(body, { model, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   // GEMINI_BASE_URL exists so tests can point this at a stand-in server; unset, it is Google's.
   const base = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
-  const url = `${base}/models/${getModel()}:generateContent?key=${getApiKey()}`;
+  const url = `${base}/models/${model || getModel()}:generateContent?key=${getApiKey()}`;
 
   // The current model answers 400 "Request contains an invalid argument" to thinkingBudget: 0.
   // Without it the model thinks as little as it can anyway (checked: no thinking tokens).
@@ -143,7 +141,7 @@ async function callGemini(body) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     logger.warn("[GEMINI_TEXT] Request failed", { error: error.message });
@@ -161,19 +159,95 @@ async function callGemini(body) {
     if (response.status === 429 || apiStatus === "RESOURCE_EXHAUSTED") {
       const error = new Error("The AI service has reached its usage limit for now. Please try again in a few minutes.");
       error.code = "AI_RATE_LIMITED";
+      error.status = response.status;
       throw error;
     }
     if (response.status === 503 || apiStatus === "UNAVAILABLE") {
       const error = new Error("The AI service is busy right now. Please try again in a moment.");
       error.code = "AI_BUSY";
+      error.status = response.status;
       throw error;
     }
 
-    throw new Error(json?.error?.message || `Gemini request failed with status ${response.status}`);
+    const error = new Error(json?.error?.message || `Gemini request failed with status ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
 
   return json;
 }
+
+/** Waiting times, here so a test can set them to zero. */
+const retryConfig = { busyDelayMs: 2500 };
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** callGemini, trying once more after a short wait when Google says it is busy. */
+async function callWithBusyRetry(body, options) {
+  try {
+    return await callGemini(body, options);
+  } catch (error) {
+    if (error.code !== "AI_BUSY") throw error;
+    logger.warn("[GEMINI_TEXT] Busy, trying once more");
+    await sleep(retryConfig.busyDelayMs);
+    return callGemini(body, options);
+  }
+}
+
+/** A copy of a response schema with every propertyOrdering hint removed. */
+function stripPropertyOrdering(schema) {
+  if (Array.isArray(schema)) return schema.map(stripPropertyOrdering);
+  if (schema && typeof schema === "object") {
+    const copy = {};
+    for (const [key, value] of Object.entries(schema)) {
+      if (key !== "propertyOrdering") copy[key] = stripPropertyOrdering(value);
+    }
+    return copy;
+  }
+  return schema;
+}
+
+// Flipped to false the first time Google rejects the hint, so later calls skip the doomed attempt.
+let propertyOrderingAccepted = true;
+
+/**
+ * callGemini for a structured-output request whose schema carries propertyOrdering.
+ *
+ * Why the hint: unless told otherwise Google writes an object's keys alphabetically, so
+ * "answer" came out before "problem" and "steps". For a worked example that means the
+ * answer is guessed before the working is done, and for a multiple-choice question the
+ * correct option is chosen before the question exists. propertyOrdering makes the model
+ * write them in the order a person would.
+ *
+ * Why the fallback: the hint is documented but this code cannot test it against Google. If
+ * Google ever answers 400 to a request carrying it, the request is repeated without it
+ * (a worse note beats no note), and the hint is dropped for the rest of the process.
+ * Also waits out one "busy" answer, which is common enough to be worth a second try.
+ */
+async function callGeminiStructured(body, options) {
+  const schema = body.generationConfig?.responseSchema;
+  const hasOrdering = Boolean(schema) && JSON.stringify(schema).includes('"propertyOrdering"');
+  const withoutOrdering = () => ({
+    ...body,
+    generationConfig: { ...body.generationConfig, responseSchema: stripPropertyOrdering(schema) },
+  });
+
+  if (!hasOrdering) return callWithBusyRetry(body, options);
+  if (!propertyOrderingAccepted) return callWithBusyRetry(withoutOrdering(), options);
+
+  try {
+    return await callWithBusyRetry(body, options);
+  } catch (error) {
+    if (error.status !== 400) throw error;
+    logger.warn("[GEMINI_TEXT] Request rejected with propertyOrdering, repeating without it", { error: error.message });
+    const json = await callWithBusyRetry(withoutOrdering(), options);
+    propertyOrderingAccepted = false;
+    return json;
+  }
+}
+
+/** An Error with a code the caller can branch on. */
+const failure = (message, code) => Object.assign(new Error(message), { code });
 
 /**
  * Reads the JSON a structured-output call returns, and its token usage.
@@ -192,12 +266,12 @@ function readStructured(json, { cutOff, declined, empty }) {
       thoughtsTokens: json.usageMetadata?.thoughtsTokenCount,
       outputTokens: json.usageMetadata?.candidatesTokenCount,
     });
-    throw new Error(cutOff);
+    throw failure(cutOff, "AI_CUT_OFF");
   }
 
   if (!raw) {
     logger.warn("[GEMINI_TEXT] No text in response", { finishReason: finish });
-    throw new Error(finish === "SAFETY" ? declined : empty);
+    throw finish === "SAFETY" ? failure(declined, "AI_DECLINED") : failure(empty, "AI_EMPTY");
   }
 
   let parsed;
@@ -209,7 +283,7 @@ function readStructured(json, { cutOff, declined, empty }) {
       rawLength: raw.length,
       tail: raw.slice(-120),
     });
-    throw new Error("Gemini returned a response that could not be parsed as JSON");
+    throw failure("Gemini returned a response that could not be parsed as JSON", "AI_BAD_JSON");
   }
 
   return {
@@ -222,57 +296,23 @@ function readStructured(json, { cutOff, declined, empty }) {
 }
 
 /**
- * Generates one lesson note.
+ * Generates one lesson note: the structured (version 2) note, with its prompt,
+ * checks and repairs, lives in LessonNoteGenerator. Required here, when first
+ * needed, because that file needs this one.
  *
- * @param {object} input
- * @param {string} input.schemeText the scheme of work's extracted text
- * @param {string} input.className
- * @param {string} input.subjectName
- * @param {string} [input.topic]
- * @param {string} [input.weekRange]
- * @param {string} [input.duration]
- * @returns {Promise<{ parsed: { title: string, objectives: string[], content: string }, usage: { inputTokens: number, outputTokens: number } }>}
+ * @param {object} input see LessonNoteGenerator.generate
+ * @returns {Promise<{ parsed: { title: string, objectives: string[], content: string }, structured: object, usage: { inputTokens: number, outputTokens: number } }>}
  */
-async function generateLessonNote({ schemeText, className, subjectName, topic, weekRange, duration, teacherBrief }) {
-  const excerpt = buildContextExcerpt(schemeText, topic);
-
-  if (!excerpt) {
-    throw new Error(
-      "This scheme of work has no readable text, so a lesson note cannot be generated from it."
-    );
-  }
-
-  const json = await callGemini({
-    contents: [
-      {
-        parts: [
-          { text: buildLessonNotePrompt({ className, subjectName, topic, weekRange, duration, teacherBrief }) },
-          { text: `\n\nSCHEME OF WORK:\n${excerpt}` },
-          ...(teacherBrief ? [{ text: `\n\nTEACHER'S INSTRUCTIONS (their conversation with you):\n${teacherBrief}` }] : []),
-        ],
-      },
-    ],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: LESSON_NOTE_SCHEMA,
-      maxOutputTokens: LESSON_NOTE_MAX_OUTPUT_TOKENS,
-      // Writing a lesson note from a short scheme of work is not a reasoning
-      // task, and thinking tokens are billed exactly like output tokens — so
-      // leaving this on cost the school roughly half of every generation's
-      // credits to produce nothing the teacher ever sees. Ignored by models
-      // that do not think, so it is safe for gemini-2.0-flash too.
-      thinkingConfig: { thinkingBudget: 0 },
-    },
-  });
-
-  return finishNote(readStructured(json, {
-    cutOff: "The lesson note was cut off before it finished. Try a single topic rather than several weeks.",
-    declined: "Gemini declined to write this lesson note. Try rewording the topic.",
-    empty: "Gemini returned no lesson note",
-  }), topic);
+function generateLessonNote(input) {
+  return require("./LessonNoteGenerator").generate(input);
 }
 
-/** Validates a parsed note and gives it the shape the rest of the app expects. */
+/** Revises a structured (version 2) note as the teacher asks. See LessonNoteGenerator.refine. */
+function refineStructuredNote(input) {
+  return require("./LessonNoteGenerator").refine(input);
+}
+
+/** Validates a parsed old-format note and gives it the shape the rest of the app expects. */
 function finishNote({ parsed, usage }, topic) {
   if (typeof parsed.content !== "string" || !parsed.content.trim()) {
     throw new Error("Gemini returned an empty lesson note");
@@ -300,6 +340,8 @@ const EXAM_MAX_OUTPUT_TOKENS_CAP = 8192;
 const examOutputCeiling = (count) =>
   Math.min(EXAM_MAX_OUTPUT_TOKENS_CAP, EXAM_OVERHEAD_TOKENS + TOKENS_PER_QUESTION * Math.max(1, count));
 
+// propertyOrdering makes the model write the question and its options BEFORE it decides
+// which one is correct (see callGeminiStructured for why the order matters).
 const EXAM_QUESTIONS_SCHEMA = {
   type: "object",
   properties: {
@@ -314,10 +356,12 @@ const EXAM_QUESTIONS_SCHEMA = {
           explanation: { type: "string" },
         },
         required: ["text", "options", "correctIndex", "explanation"],
+        propertyOrdering: ["text", "options", "correctIndex", "explanation"],
       },
     },
   },
   required: ["questions"],
+  propertyOrdering: ["questions"],
 };
 
 const DIFFICULTY_GUIDE = {
@@ -337,7 +381,12 @@ ${weekRange ? `- Week(s): ${weekRange}` : ""}
 - Difficulty: ${difficulty} (${DIFFICULTY_GUIDE[difficulty] || DIFFICULTY_GUIDE.medium})
 
 Write exactly ${count} questions from the scheme of work below. Rules:
-- Ask only about what the scheme of work actually covers. Do not introduce facts, figures or topics it does not contain.
+- The scheme of work decides WHICH topics the questions cover: ${
+  topic || weekRange
+    ? "stay inside the topic and week named above, and never ask about a topic from another week"
+    : "spread the questions across the topics the scheme of work lists, and ask about nothing it does not list"
+}. Within that scope, use your own subject knowledge to write accurate questions; the scheme is only an outline and will not state every fact.
+- Never state a fact you are not sure is correct, and check that the option you mark correct really is the only correct one.
 - Each question has exactly 4 options and exactly one correct answer. correctIndex is the 0-based position of the correct option.
 - Make the wrong options plausible, but clearly wrong to a student who learned the topic. Never use "all of the above" or "none of the above".
 - Vary which position holds the correct answer; do not always put it first.
@@ -357,12 +406,12 @@ Return only the requested JSON.`;
  * @returns {Promise<{ questions: unknown, usage: { inputTokens: number, outputTokens: number } }>}
  */
 async function generateExamQuestions({ schemeText, className, subjectName, topic, weekRange, count, difficulty = "medium" }) {
-  const excerpt = buildContextExcerpt(schemeText, topic);
+  const excerpt = buildContextExcerpt(schemeText, topic, { weekRange });
   if (!excerpt) {
     throw new Error("This scheme of work has no readable text, so questions cannot be written from it.");
   }
 
-  const json = await callGemini({
+  const json = await callGeminiStructured({
     contents: [
       {
         parts: [
@@ -428,7 +477,7 @@ ${excerpt}`;
  * @returns {Promise<{ reply: string, readyToGenerate: boolean, usage: { inputTokens: number, outputTokens: number } }>}
  */
 async function chatTurn({ history, schemeText, className, subjectName, topic, weekRange, duration }) {
-  const excerpt = buildContextExcerpt(schemeText, topic);
+  const excerpt = buildContextExcerpt(schemeText, topic, { weekRange });
   if (!excerpt) {
     throw new Error("This scheme of work has no readable text, so a lesson note cannot be planned from it.");
   }
@@ -460,7 +509,8 @@ async function chatTurn({ history, schemeText, className, subjectName, topic, we
 }
 
 /**
- * Revises a finished note as the teacher asks, returning the whole new note.
+ * Revises a finished note WRITTEN IN THE OLD FORMAT as the teacher asks, returning
+ * the whole new note. Notes with a structure are revised by refineStructuredNote.
  *
  * @returns {Promise<{ parsed: { title: string, objectives: string[], content: string }, usage: { inputTokens: number, outputTokens: number } }>}
  */
@@ -490,7 +540,7 @@ Return only the requested JSON.`,
     generationConfig: {
       responseMimeType: "application/json",
       responseSchema: LESSON_NOTE_SCHEMA,
-      maxOutputTokens: LESSON_NOTE_MAX_OUTPUT_TOKENS,
+      maxOutputTokens: LEGACY_NOTE_MAX_OUTPUT_TOKENS,
       thinkingConfig: { thinkingBudget: 0 },
     },
   });
@@ -507,19 +557,23 @@ Return only the requested JSON.`,
 
 module.exports = {
   callGemini,
+  callGeminiStructured,
+  stripPropertyOrdering,
+  retryConfig,
   readStructured,
   getApiKey,
   generateLessonNote,
+  refineStructuredNote,
   chatTurn,
   refineNote,
   generateExamQuestions,
   examOutputCeiling,
   buildTeacherBrief,
-  buildLessonNotePrompt,
   CHAT_MAX_OUTPUT_TOKENS,
   MAX_BRIEF_CHARS,
   getModel,
+  getNoteModel,
   buildContextExcerpt,
-  LESSON_NOTE_MAX_OUTPUT_TOKENS,
+  LEGACY_NOTE_MAX_OUTPUT_TOKENS,
   MAX_CONTEXT_CHARS,
 };

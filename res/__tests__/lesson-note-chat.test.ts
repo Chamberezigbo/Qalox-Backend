@@ -24,7 +24,14 @@ jest.mock("../Services/AiCreditService", () => ({
 jest.mock("../Services/AiGenerationWorker", () => ({ processJob: jest.fn(() => Promise.resolve()) }));
 jest.mock("../Services/GeminiTextService", () => {
   const actual = jest.requireActual("../Services/GeminiTextService");
-  return { ...actual, chatTurn: jest.fn(), refineNote: jest.fn(), getModel: () => "test-model" };
+  return {
+    ...actual,
+    chatTurn: jest.fn(),
+    refineNote: jest.fn(),
+    refineStructuredNote: jest.fn(),
+    getModel: () => "test-model",
+    getNoteModel: () => "test-note-model",
+  };
 });
 
 import AiCreditService from "../Services/AiCreditService";
@@ -84,6 +91,74 @@ describe("startChat", () => {
     expect(out.data.messages[0]).toMatchObject({ role: "model", content: TURN.reply });
     expect(credits.trueUpCredits).toHaveBeenCalledWith(7, 5, TURN.usage);
     expect(gemini.chatTurn.mock.calls[0][0].history).toHaveLength(1);
+  });
+
+  it("stores the week as text, and tells the AI the week and the sub-topic", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    await run(controller.startChat, {
+      body: { ...body, weekNumber: 5, subTopic: "The leaf", duration: "40 minutes" },
+    });
+
+    const turn = gemini.chatTurn.mock.calls[0][0];
+    expect(turn).toMatchObject({ topic: "Photosynthesis", weekRange: "Week 5", duration: "40 minutes" });
+    expect(turn.history[0].content).toContain("(sub-topic: The leaf)");
+    const stored = mockPrisma.lessonNoteChat.create.mock.calls[0][0].data;
+    expect(stored).toMatchObject({ topic: "Photosynthesis", weekRange: "Week 5", duration: "40 minutes" });
+  });
+
+  it("asks for a week or a topic before spending anything, so the note can match the scheme", async () => {
+    const { status, body: out } = await run(controller.startChat, { body: { classId: 11, subjectId: 12 } });
+
+    expect(status).toBe(400);
+    expect(out.code).toBe("INVALID_REQUEST");
+    expect(out.message).toBe("Choose the week or type the topic, so the note matches your scheme of work.");
+    expect(credits.reserveCredits).not.toHaveBeenCalled();
+    expect(gemini.chatTurn).not.toHaveBeenCalled();
+    expect(mockPrisma.lessonNoteChat.create).not.toHaveBeenCalled();
+  });
+
+  it("starts from a week alone, and tells the AI to follow what the scheme lists for that week", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    const { status } = await run(controller.startChat, { body: { classId: 11, subjectId: 12, weekNumber: 5 } });
+
+    expect(status).toBe(201);
+    const opening = gemini.chatTurn.mock.calls[0][0].history[0].content;
+    expect(opening).toContain("the topic the scheme of work lists for Week 5");
+    expect(opening).not.toContain("undefined");
+  });
+
+  it("cuts a long duration to the size of its column instead of failing after the AI was paid", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    await run(controller.startChat, { body: { ...body, duration: "d".repeat(200) } });
+
+    expect(mockPrisma.lessonNoteChat.create.mock.calls[0][0].data.duration).toHaveLength(50);
+  });
+
+  it("keeps working for a client that still sends the week as text", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    await run(controller.startChat, { body: { ...body, weekRange: "Weeks 3-4" } });
+
+    expect(mockPrisma.lessonNoteChat.create.mock.calls[0][0].data.weekRange).toBe("Weeks 3-4");
   });
 
   it("refunds and saves nothing when the AI fails", async () => {
@@ -198,6 +273,50 @@ describe("generateFromChat", () => {
     expect(mockPrisma.lessonNoteChat.update).toHaveBeenCalledWith({ where: { id: 20 }, data: { status: "generating" } });
   });
 
+  it("takes the week, sub-topic and date the client sends again, and falls back to the week the chat was started with", async () => {
+    await run(controller.generateFromChat, {
+      params: { id: "20" },
+      body: { weekNumber: 5, subTopic: "The leaf", lessonDate: "2026-12-28" },
+    });
+
+    const data = mockPrisma.aiGenerationJob.create.mock.calls[0][0].data;
+    expect(JSON.parse(data.inputParamsJson)).toEqual({
+      topic: "Photosynthesis",
+      subTopic: "The leaf",
+      weekNumber: 5,
+      weekRange: null,
+      lessonDate: "2026-12-28",
+      duration: null,
+      chatId: 20,
+    });
+    expect(data.model).toBe("test-note-model");
+
+    mockPrisma.aiGenerationJob.create.mockClear();
+    mockPrisma.lessonNoteChat.findFirst.mockResolvedValue({ ...CHAT, topic: null, weekRange: "Week 7" });
+    await run(controller.generateFromChat, { params: { id: "20" } });
+    expect(JSON.parse(mockPrisma.aiGenerationJob.create.mock.calls[0][0].data.inputParamsJson)).toMatchObject({ weekNumber: 7, weekRange: "Week 7" });
+  });
+
+  it("will not write a note that names neither a week nor a topic", async () => {
+    mockPrisma.lessonNoteChat.findFirst.mockResolvedValue({ ...CHAT, topic: null, weekRange: null });
+
+    const { status, body } = await run(controller.generateFromChat, { params: { id: "20" } });
+
+    expect(status).toBe(400);
+    expect(body.code).toBe("INVALID_REQUEST");
+    expect(credits.reserveCredits).not.toHaveBeenCalled();
+    expect(mockPrisma.aiGenerationJob.create).not.toHaveBeenCalled();
+  });
+
+  it("reserves the worst case of one note plus the conversation it carries", async () => {
+    await run(controller.generateFromChat, { params: { id: "20" } });
+
+    const estimate = credits.creditsForTokens.mock.calls[0][0];
+    const brief = "Teacher: use market examples";
+    expect(estimate.outputTokens).toBe(8192 + 2048);
+    expect(estimate.inputTokens).toBe(Math.ceil("Week 1: Photosynthesis".length / 4) + Math.ceil(brief.length / 4) + 3000 + 1500);
+  });
+
   it("refunds the reservation if the job cannot be created", async () => {
     mockPrisma.aiGenerationJob.create.mockRejectedValue(new Error("db"));
     const { next } = await run(controller.generateFromChat, { params: { id: "20" } });
@@ -244,12 +363,93 @@ describe("refineNote", () => {
     expect(gemini.refineNote.mock.calls[0][0].note).toEqual({ title: "T", objectives: ["a"], content: "## Objectives" });
   });
 
+  it("reserves an old-format revision against the old, smaller ceiling", async () => {
+    gemini.refineNote.mockResolvedValue({
+      parsed: { title: "T2", objectives: ["b"], content: "revised" },
+      usage: { inputTokens: 2000, outputTokens: 900 },
+    });
+
+    await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+
+    expect(credits.creditsForTokens.mock.calls[0][0].outputTokens).toBe(4096);
+    expect(gemini.refineStructuredNote).not.toHaveBeenCalled();
+  });
+
   it("leaves the note untouched and refunds when the AI fails", async () => {
     gemini.refineNote.mockRejectedValue(new Error("down"));
     const { status } = await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
     expect(status).toBe(502);
     expect(mockPrisma.lessonNote.update).not.toHaveBeenCalled();
     expect(credits.refundCredits).toHaveBeenCalled();
+  });
+
+  describe("a note written as sections", () => {
+    const structured = {
+      schemaVersion: 2,
+      info: { subject: "Biology", className: "SS2", topic: "Photosynthesis", subTopic: "The leaf", weekNumber: 5 },
+      title: "T",
+      objectives: ["a"],
+    };
+    const sectioned = { ...note, structuredJson: JSON.stringify(structured) };
+    const revised = {
+      parsed: { title: "T2", objectives: ["b"], content: "revised markdown" },
+      structured: { ...structured, title: "T2", info: { ...structured.info, topic: "Photosynthesis in plants" } },
+      usage: { inputTokens: 6000, outputTokens: 5000 },
+    };
+
+    beforeEach(() => mockPrisma.lessonNote.findFirst.mockResolvedValue(sectioned));
+
+    it("revises the sections, and saves the new structure with its readable copy", async () => {
+      gemini.refineStructuredNote.mockResolvedValue(revised);
+
+      const { status, body } = await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+
+      expect(status).toBe(200);
+      expect(gemini.refineNote).not.toHaveBeenCalled();
+      expect(gemini.refineStructuredNote.mock.calls[0][0]).toMatchObject({ note: structured, instruction: "shorter", subjectName: "Biology" });
+
+      const data = mockPrisma.lessonNote.update.mock.calls[0][0].data;
+      expect(data).toMatchObject({ title: "T2", topic: "Photosynthesis in plants", content: "revised markdown", objectivesJson: '["b"]' });
+      expect(JSON.parse(data.structuredJson).title).toBe("T2");
+      expect(data).not.toHaveProperty("source");
+      expect(body.data.note.structuredJson).toBe(data.structuredJson);
+      expect(credits.trueUpCredits).toHaveBeenCalledWith(7, 5, revised.usage);
+    });
+
+    it("reserves it like writing a note, because the same checks run, plus the note it reads", async () => {
+      gemini.refineStructuredNote.mockResolvedValue(revised);
+
+      await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+
+      const estimate = credits.creditsForTokens.mock.calls[0][0];
+      expect(estimate.outputTokens).toBe(8192 + 2048);
+      expect(estimate.inputTokens).toBeGreaterThan(3000 + 1500 + Math.ceil(sectioned.structuredJson.length / 4));
+    });
+
+    it("leaves the note untouched, and says why, when the revision cannot be made", async () => {
+      gemini.refineStructuredNote.mockRejectedValue(new Error("The AI could not write a complete lesson note this time. Please try again."));
+
+      const { status, body } = await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+
+      expect(status).toBe(502);
+      expect(body.message).toContain("could not write a complete lesson note");
+      expect(mockPrisma.lessonNote.update).not.toHaveBeenCalled();
+      expect(credits.refundCredits).toHaveBeenCalledWith(7, 5);
+    });
+
+    it("revises the readable text instead when the saved structure is damaged", async () => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue({ ...note, structuredJson: "{not json" });
+      gemini.refineNote.mockResolvedValue({
+        parsed: { title: "T2", objectives: ["b"], content: "revised" },
+        usage: { inputTokens: 2000, outputTokens: 900 },
+      });
+
+      const { status } = await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+
+      expect(status).toBe(200);
+      expect(gemini.refineStructuredNote).not.toHaveBeenCalled();
+      expect(mockPrisma.lessonNote.update.mock.calls[0][0].data).not.toHaveProperty("structuredJson");
+    });
   });
 
   it("needs the note to be written first", async () => {

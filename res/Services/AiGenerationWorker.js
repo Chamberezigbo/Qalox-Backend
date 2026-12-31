@@ -3,6 +3,7 @@ const logger = require("../config/logger");
 const GeminiTextService = require("./GeminiTextService");
 const AiCreditService = require("./AiCreditService");
 const { normalizeGeneratedQuestions } = require("../util/testQuestions");
+const { todayInLagos } = require("../util/lessonNoteRequest");
 
 /**
  * Runs AI generation jobs in the background, so a request that takes 10-30
@@ -137,6 +138,23 @@ async function processExamQuestionsJob(job, params, className) {
   });
 }
 
+/**
+ * The term's name and its session's name, for the note's general information. Looked up
+ * defensively: a note without them is still a good note, so this must never fail the job.
+ */
+async function loadTermNames(termId) {
+  try {
+    const term = await prisma.academicTerm.findUnique({
+      where: { id: termId },
+      select: { name: true, session: { select: { name: true } } },
+    });
+    return { term: term?.name || "", session: term?.session?.name || "" };
+  } catch (error) {
+    logger.warn("[AI_WORKER] Could not read the term for a lesson note", { termId, error: error.message });
+    return { term: "", session: "" };
+  }
+}
+
 /** The chat a job belongs to, read defensively: this runs while handling another failure. */
 function safeChatId(inputParamsJson) {
   try {
@@ -196,17 +214,25 @@ async function processJob({ jobId }) {
 
     await setProgress(jobId, 35, STAGES.DRAFTING);
 
-    const { parsed, usage } = await GeminiTextService.generateLessonNote({
+    const { term, session } = await loadTermNames(job.academicTermId);
+
+    // The generator reports its own stages (drafting, checking, fixing, checking the answers).
+    const { parsed, structured, usage } = await GeminiTextService.generateLessonNote({
       teacherBrief,
       schemeText: job.schemeOfWork.extractedText,
       className,
       subjectName: job.subject?.name || "",
-      topic: params.topic,
+      weekNumber: params.weekNumber,
       weekRange: params.weekRange,
+      topic: params.topic,
+      subTopic: params.subTopic,
       duration: params.duration,
+      lessonDate: params.lessonDate || todayInLagos(),
+      info: { term, session },
+      onStage: (stage, progress) => setProgress(jobId, progress, stage),
     });
 
-    await setProgress(jobId, 80, STAGES.FORMATTING);
+    await setProgress(jobId, 85, STAGES.FORMATTING);
 
     // Written as a draft, never published. The teacher reviews and approves it
     // — the same generate-then-confirm flow the exam timetable builder uses.
@@ -219,10 +245,12 @@ async function processJob({ jobId }) {
         staffId: job.staffId,
         schemeOfWorkId: job.schemeOfWorkId,
         generationJobId: job.id,
-        title: parsed.title,
-        topic: params.topic || null,
+        // Both columns are 255 characters; the note's own title and topic fields allow a few more.
+        title: String(parsed.title || "Lesson Note").slice(0, 255),
+        topic: (structured?.info?.topic || params.topic || "").slice(0, 255) || null,
         objectivesJson: JSON.stringify(parsed.objectives),
         content: parsed.content,
+        structuredJson: structured ? JSON.stringify(structured) : null,
         status: "draft",
         source: "ai_generated",
       },

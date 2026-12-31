@@ -4,6 +4,9 @@ const logger = require("../../config/logger");
 const AiCreditService = require("../../Services/AiCreditService");
 const AiGenerationWorker = require("../../Services/AiGenerationWorker");
 const GeminiTextService = require("../../Services/GeminiTextService");
+const LessonNoteGenerator = require("../../Services/LessonNoteGenerator");
+const { buildSchemeWindow } = require("../../util/schemeWindow");
+const { readLessonInput, weekText, weekFromRange } = require("../../util/lessonNoteRequest");
 
 /**
  * Chat with the AI about how a lesson note should be written.
@@ -151,17 +154,26 @@ const asHistory = (messages) => messages.map(({ role, content }) => ({ role, con
 
 /**
  * POST /api/teacher/lesson-notes/chats
- * Body: { classId, subjectId, topic?, weekRange?, duration? }
+ * Body: { classId, subjectId, topic?, subTopic?, weekNumber?, weekRange?, duration? }
+ * The chat stores the topic, the week (as text) and the duration. The sub-topic only
+ * shapes the opening question; the client sends it again when it asks for the note.
  */
 exports.startChat = async (req, res, next) => {
   try {
     const { staffId, schoolId } = req;
     const classId = Number(req.body.classId);
     const subjectId = Number(req.body.subjectId);
-    const { topic, weekRange, duration } = req.body;
+    const lesson = readLessonInput(req.body);
+    const topic = lesson.topic || undefined;
+    const weekRange = weekText(lesson) || undefined;
+    const duration = lesson.duration || undefined;
 
     if (!classId || !subjectId) {
       throw new ChatError(400, "classId and subjectId are required", "INVALID_REQUEST");
+    }
+    // Asked here, before anything is billed: a chat with neither would only fail later, when the note is written.
+    if (!lesson.weekNumber && !lesson.topic && !lesson.weekRange) {
+      throw new ChatError(400, "Choose the week or type the topic, so the note matches your scheme of work.", "INVALID_REQUEST");
     }
     await assertTeaches(staffId, classId, subjectId);
 
@@ -179,12 +191,14 @@ exports.startChat = async (req, res, next) => {
 
     // The opening message is invisible to the teacher: it only exists so the AI
     // has something to answer, and the answer is its first question.
-    const opening = `I want to write a lesson note on ${topic || "the next topic in the scheme of work"}. Ask me what you need to know.`;
+    const subTopicNote = lesson.subTopic ? ` (sub-topic: ${lesson.subTopic})` : "";
+    const aboutTopic = topic || (weekRange ? `the topic the scheme of work lists for ${weekRange}` : "the next topic in the scheme of work");
+    const opening = `I want to write a lesson note on ${aboutTopic}${subTopicNote}. Ask me what you need to know.`;
     const history = [{ role: "user", content: opening }];
 
     const { result, charged } = await billedCall(
       schoolId,
-      chatEstimate(GeminiTextService.buildContextExcerpt(scheme.extractedText, topic), history),
+      chatEstimate(GeminiTextService.buildContextExcerpt(scheme.extractedText, topic, { weekRange }), history),
       () =>
         GeminiTextService.chatTurn({
           history,
@@ -298,7 +312,10 @@ exports.sendMessage = async (req, res, next) => {
 
     const { result, charged } = await billedCall(
       req.schoolId,
-      chatEstimate(GeminiTextService.buildContextExcerpt(chat.schemeOfWork.extractedText, chat.topic), history),
+      chatEstimate(
+        GeminiTextService.buildContextExcerpt(chat.schemeOfWork.extractedText, chat.topic, { weekRange: chat.weekRange }),
+        history
+      ),
       () =>
         GeminiTextService.chatTurn({
           history,
@@ -339,18 +356,33 @@ exports.sendMessage = async (req, res, next) => {
 
 /**
  * POST /api/teacher/lesson-notes/chats/:id/generate
+ * Body (optional): { weekNumber?, subTopic?, lessonDate? }
  * Writes the note from the conversation. Asynchronous, polled through the
  * existing GET /lesson-notes/generate/:jobId.
+ *
+ * The chat itself keeps only the topic, the week as text and the duration, so the
+ * client sends the week number, sub-topic and lesson date again here.
  */
 exports.generateFromChat = async (req, res, next) => {
   try {
     const { staffId, schoolId } = req;
     const chat = await loadChat(req);
+    const lesson = readLessonInput(req.body);
+    const weekNumber = lesson.weekNumber ?? weekFromRange(chat.weekRange);
 
     if (chat.status === "generated") {
       throw new ChatError(409, "This note is already written. Use the refine box to change it.", "CHAT_FINISHED", {
         lessonNoteId: chat.lessonNoteId,
       });
+    }
+
+    // Without a week or a topic the AI would have to guess which part of the scheme this lesson is.
+    if (!weekNumber && !chat.topic && !chat.weekRange) {
+      throw new ChatError(
+        400,
+        "Choose the week or type the topic, so the note matches your scheme of work.",
+        "INVALID_REQUEST"
+      );
     }
 
     const inFlight = await prisma.aiGenerationJob.findFirst({
@@ -391,10 +423,15 @@ exports.generateFromChat = async (req, res, next) => {
     });
     const brief = GeminiTextService.buildTeacherBrief(messages);
 
-    const excerpt = GeminiTextService.buildContextExcerpt(scheme.extractedText, chat.topic);
-    const estimatedInputTokens =
-      AiCreditService.estimateTokensFromText(excerpt) + AiCreditService.estimateTokensFromText(brief) + 500;
-    const estimatedOutputTokens = GeminiTextService.LESSON_NOTE_MAX_OUTPUT_TOKENS;
+    // The worst case of one note: the part of the scheme that will be sent, the conversation, the
+    // instructions, and the full output ceiling of the note and its answer check.
+    const window = buildSchemeWindow(scheme.extractedText, {
+      weekNumber,
+      topic: chat.topic || "",
+      subTopic: lesson.subTopic,
+    });
+    const { inputTokens: estimatedInputTokens, outputTokens: estimatedOutputTokens } =
+      LessonNoteGenerator.reservationEstimate({ schemeChars: window.text.length, extraChars: brief.length });
 
     const { reserved } = await AiCreditService.reserveCredits(
       schoolId,
@@ -415,12 +452,15 @@ exports.generateFromChat = async (req, res, next) => {
           academicTermId: chat.academicTermId,
           inputParamsJson: JSON.stringify({
             topic: chat.topic,
+            subTopic: lesson.subTopic,
+            weekNumber,
             weekRange: chat.weekRange,
+            lessonDate: lesson.lessonDate,
             duration: chat.duration,
             chatId: chat.id,
           }),
           status: "queued",
-          model: GeminiTextService.getModel(),
+          model: GeminiTextService.getNoteModel(),
           estimatedInputTokens,
           estimatedOutputTokens,
           creditsReserved: reserved,
@@ -477,43 +517,90 @@ exports.refineNote = async (req, res, next) => {
       throw new ChatError(429, "You've used all the changes available for this note. You can still edit it by hand.", "REFINE_LIMIT_REACHED");
     }
 
-    let objectives = [];
-    try {
-      objectives = JSON.parse(note.objectivesJson || "[]");
-    } catch {
-      // Unreadable objectives are treated as none rather than blocking the change.
+    // A note written as sections is revised as sections; an older one, as the single block of text it is.
+    let structuredNote = null;
+    if (note.structuredJson) {
+      try {
+        structuredNote = JSON.parse(note.structuredJson);
+      } catch {
+        // A damaged copy falls back to the readable text below rather than blocking the change.
+      }
     }
 
-    const excerpt = GeminiTextService.buildContextExcerpt(chat.schemeOfWork.extractedText, chat.topic);
-    const { result, charged } = await billedCall(
-      req.schoolId,
-      {
-        inputTokens:
-          AiCreditService.estimateTokensFromText(excerpt) +
-          AiCreditService.estimateTokensFromText(note.content) +
-          AiCreditService.estimateTokensFromText(instruction) +
-          500,
-        outputTokens: GeminiTextService.LESSON_NOTE_MAX_OUTPUT_TOKENS,
-      },
-      () =>
-        GeminiTextService.refineNote({
+    let billed;
+    let data;
+    if (structuredNote) {
+      const info = structuredNote.info || {};
+      const window = buildSchemeWindow(chat.schemeOfWork.extractedText, {
+        weekNumber: info.weekNumber,
+        topic: info.topic,
+        subTopic: info.subTopic,
+      });
+      // Revising re-runs the same checks as writing, so it is reserved like writing, plus the note it reads.
+      const estimate = LessonNoteGenerator.reservationEstimate({
+        schemeChars: window.text.length,
+        extraChars: note.structuredJson.length + instruction.length,
+      });
+
+      billed = await billedCall(req.schoolId, estimate, () =>
+        GeminiTextService.refineStructuredNote({
           schemeText: chat.schemeOfWork.extractedText,
           className: classLabel(chat.class),
           subjectName: chat.subject?.name || "",
-          topic: chat.topic,
-          note: { title: note.title, objectives, content: note.content },
+          note: structuredNote,
           instruction,
         })
-    );
+      );
 
-    const updated = await prisma.lessonNote.update({
-      where: { id: note.id },
-      data: {
-        title: result.parsed.title,
-        objectivesJson: JSON.stringify(result.parsed.objectives),
-        content: result.parsed.content,
-      },
-    });
+      const { parsed, structured } = billed.result;
+      data = {
+        title: parsed.title.slice(0, 255),
+        topic: structured.info.topic.slice(0, 255) || null,
+        objectivesJson: JSON.stringify(parsed.objectives),
+        content: parsed.content,
+        structuredJson: JSON.stringify(structured),
+      };
+    } else {
+      let objectives = [];
+      try {
+        objectives = JSON.parse(note.objectivesJson || "[]");
+      } catch {
+        // Unreadable objectives are treated as none rather than blocking the change.
+      }
+
+      const excerpt = GeminiTextService.buildContextExcerpt(chat.schemeOfWork.extractedText, chat.topic, {
+        weekRange: chat.weekRange,
+      });
+      billed = await billedCall(
+        req.schoolId,
+        {
+          inputTokens:
+            AiCreditService.estimateTokensFromText(excerpt) +
+            AiCreditService.estimateTokensFromText(note.content) +
+            AiCreditService.estimateTokensFromText(instruction) +
+            500,
+          outputTokens: GeminiTextService.LEGACY_NOTE_MAX_OUTPUT_TOKENS,
+        },
+        () =>
+          GeminiTextService.refineNote({
+            schemeText: chat.schemeOfWork.extractedText,
+            className: classLabel(chat.class),
+            subjectName: chat.subject?.name || "",
+            topic: chat.topic,
+            note: { title: note.title, objectives, content: note.content },
+            instruction,
+          })
+      );
+
+      data = {
+        title: billed.result.parsed.title,
+        objectivesJson: JSON.stringify(billed.result.parsed.objectives),
+        content: billed.result.parsed.content,
+      };
+    }
+
+    const { result, charged } = billed;
+    const updated = await prisma.lessonNote.update({ where: { id: note.id }, data });
 
     await prisma.lessonNoteChatMessage.createMany({
       data: [

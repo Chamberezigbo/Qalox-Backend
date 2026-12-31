@@ -2,6 +2,8 @@ jest.mock("../config/logger", () => ({ warn: jest.fn(), info: jest.fn(), error: 
 
 import GeminiTextService from "../Services/GeminiTextService";
 const gemini = GeminiTextService as any;
+const Structure = require("../util/lessonNoteStructure");
+const { BIOLOGY_SCHEME, SCIENCE_INFO, goodScienceReply } = require("./helpers/lessonNoteFixtures");
 
 const reply = (obj: any, finishReason = "STOP") => ({
   ok: true,
@@ -14,6 +16,7 @@ const reply = (obj: any, finishReason = "STOP") => ({
 beforeEach(() => {
   process.env.GEMINI_API_KEY = "test";
   (global as any).fetch = jest.fn();
+  gemini.retryConfig.busyDelayMs = 0; // the "busy" tests would otherwise wait out the real pause
 });
 
 describe("buildTeacherBrief", () => {
@@ -41,19 +44,7 @@ describe("buildTeacherBrief", () => {
   });
 });
 
-describe("buildLessonNotePrompt", () => {
-  const base = { className: "SS2", subjectName: "Biology" };
-
-  it("lets the scheme decide what is covered, and the teacher decide how, only when there is a brief", () => {
-    const withBrief = gemini.buildLessonNotePrompt({ ...base, teacherBrief: "Teacher: use market examples" });
-    expect(withBrief).toContain("decides WHAT is covered");
-    expect(withBrief).toContain("decide HOW the lesson is taught");
-
-    const without = gemini.buildLessonNotePrompt(base);
-    expect(without).toContain("decides WHAT is covered");
-    expect(without).not.toContain("decide HOW");
-  });
-});
+// The lesson note's own instructions, schema and checks are tested in lesson-note-generator.test.ts.
 
 describe("chatTurn", () => {
   const input = {
@@ -85,15 +76,51 @@ describe("chatTurn", () => {
 });
 
 describe("generateLessonNote with a brief", () => {
-  it("puts the conversation in the request", async () => {
-    (global as any).fetch.mockResolvedValue(reply({ title: "T", objectives: ["a"], content: "body" }));
+  it("puts the conversation in the request, and returns the note in both the old and the new shape", async () => {
+    (global as any).fetch.mockResolvedValue(reply(goodScienceReply()));
 
-    await gemini.generateLessonNote({
-      schemeText: "Week 1", className: "SS2", subjectName: "Biology", topic: "Photo", teacherBrief: "Teacher: market examples",
+    const out = await gemini.generateLessonNote({
+      schemeText: BIOLOGY_SCHEME, className: "SS 2", subjectName: "Biology", weekNumber: 5, topic: "Photosynthesis",
+      teacherBrief: "Teacher: market examples",
     });
 
     const body = JSON.parse((global as any).fetch.mock.calls[0][1].body);
     expect(JSON.stringify(body.contents)).toContain("market examples");
+    // The three columns every older screen reads, and the structure the new one draws.
+    expect(out.parsed).toMatchObject({ title: "Photosynthesis" });
+    expect(out.parsed.content).toContain("## B. Learning Objectives");
+    expect(out.structured.schemaVersion).toBe(2);
+    expect(out.usage).toEqual({ inputTokens: 100, outputTokens: 20 });
+  });
+});
+
+describe("refineStructuredNote", () => {
+  it("revises a note that has sections, by way of the generator", async () => {
+    (global as any).fetch.mockResolvedValue(reply(goodScienceReply({ conclusion: "A revised conclusion that sums up the lesson well." })));
+    const stored = Structure.normalizeStructuredNote(goodScienceReply(), { info: SCIENCE_INFO });
+
+    const out = await gemini.refineStructuredNote({
+      schemeText: BIOLOGY_SCHEME, className: "SS 2", subjectName: "Biology", note: stored, instruction: "shorter conclusion",
+    });
+
+    expect(out.structured.conclusion).toBe("A revised conclusion that sums up the lesson well.");
+    expect(JSON.stringify(JSON.parse((global as any).fetch.mock.calls[0][1].body).contents)).toContain("shorter conclusion");
+  });
+});
+
+describe("buildContextExcerpt", () => {
+  it("sends a scheme that fits whole", () => {
+    expect(gemini.buildContextExcerpt("Week 1: Cells", "Cells")).toBe("Week 1: Cells");
+  });
+
+  it("finds the week of a long scheme when the topic is not in it, instead of sending the opening weeks", () => {
+    const filler = "a".repeat(gemini.MAX_CONTEXT_CHARS);
+    const scheme = `Week 1: Cells\n${filler}\nWeek 8: Respiration\n${filler}`;
+
+    const excerpt = gemini.buildContextExcerpt(scheme, "something the scheme words differently", { weekRange: "Week 8" });
+
+    expect(excerpt).toContain("Week 8: Respiration");
+    expect(excerpt.length).toBeLessThanOrEqual(gemini.MAX_CONTEXT_CHARS);
   });
 });
 
@@ -110,6 +137,25 @@ describe("refineNote", () => {
     expect(sent).toContain("original body");
     expect(sent).toContain("make it shorter");
     expect(out.parsed.content).toBe("revised");
+  });
+});
+
+describe("generateExamQuestions: what the questions are held to", () => {
+  const questions = { questions: [{ text: "Q?", options: ["a", "b", "c", "d"], correctIndex: 0, explanation: "Because." }] };
+  const promptOf = () => JSON.parse((global as any).fetch.mock.calls[0][1].body).contents[0].parts[0].text;
+  const lesson = { schemeText: "Week 1: Cells", className: "SS2", subjectName: "Biology", count: 1 };
+
+  it("holds the questions to the topic and week the teacher named", async () => {
+    (global as any).fetch.mockResolvedValue(reply(questions));
+    await gemini.generateExamQuestions({ ...lesson, topic: "Cells", weekRange: "Week 1" });
+    expect(promptOf()).toContain("stay inside the topic and week named above");
+  });
+
+  it("spreads them over the whole scheme when no topic or week was named, rather than pointing at a scope that is not there", async () => {
+    (global as any).fetch.mockResolvedValue(reply(questions));
+    await gemini.generateExamQuestions(lesson);
+    expect(promptOf()).toContain("spread the questions across the topics the scheme of work lists");
+    expect(promptOf()).not.toContain("named above");
   });
 });
 
