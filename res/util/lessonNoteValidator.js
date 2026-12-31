@@ -257,14 +257,18 @@ function extractNumbers(text) {
   rest = rest.replace(/(?<=[A-Za-z)])\s*\^\s*\(?-?\d+\)?/g, " ");
 
   // The whole number must not be the end of a fraction ("1/2 3/4" is two fractions, not "2 3/4").
-  rest = rest.replace(/(?<![\d/.])(-?\d+)\s+(\d+)\s*\/\s*(\d+)/g, (_, whole, num, den) => {
+  const mixedNumber = (_, whole, num, den) => {
     const d = Number(den);
     if (d) {
       const w = Number(whole);
       numbers.push(w + (w < 0 || Object.is(w, -0) ? -1 : 1) * (Number(num) / d));
     }
     return " ";
-  });
+  };
+  // Some writers put the fraction of a mixed number in brackets: "5 (3/4)" is five and three quarters, the same as
+  // "5 3/4". This is only read in an answer, where nothing is being multiplied.
+  rest = rest.replace(/(?<![\d/.])(-?\d+)\s*\(\s*(\d+)\s*\/\s*(\d+)\s*\)/g, mixedNumber);
+  rest = rest.replace(/(?<![\d/.])(-?\d+)\s+(\d+)\s*\/\s*(\d+)/g, mixedNumber);
   rest = rest.replace(/(-?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/g, (_, num, den) => {
     const d = Number(den);
     if (d) numbers.push(Number(num) / d);

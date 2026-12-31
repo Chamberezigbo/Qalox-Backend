@@ -76,7 +76,7 @@ const WORKED_EXAMPLE_SCHEMA = {
   type: "object",
   properties: {
     problem: text("The problem, stated in full."),
-    steps: list("The working, one numbered step per item, in order. Show every calculation."),
+    steps: list("The working, one step per item, in order. Show every calculation. Do not write step numbers or the word Step: the document numbers the lines."),
     answer: text("The final answer, written last, with its unit where there is one."),
   },
   required: ["problem", "steps", "answer"],
@@ -215,7 +215,7 @@ const FIX_SCHEMA = {
         type: "object",
         properties: {
           id: text("The id of the problem, copied exactly."),
-          steps: list("The correct working, one numbered step per item."),
+          steps: list("The correct working, one step per item, without step numbers or the word Step."),
           answer: text("The correct final answer, with its unit."),
         },
         required: ["id", "steps", "answer"],
@@ -303,7 +303,7 @@ WHAT TO WRITE (fill every field)
 - presentation: 3 to 6 steps in teaching order, planned to fit the lesson duration. This is the heart of the note and it must be complete.
   - explanation: the real content, in full, in clear paragraphs. Define every new term. Explain how and why, not only what.
   - keyPoints: what the students write in their notebooks.
-  - examples: worked examples as the subject requires (problem, numbered steps, answer last).
+  - examples: worked examples as the subject requires (problem, the working one step per item with no numbers or "Step" label, answer last).
   - table: only when a comparison or data really needs one.
   - teacherActivity and studentActivity: what the teacher and the students actually do in this step.
 - evaluation: 4 to 6 questions that test what this lesson taught, each with its correct answer and marks.
@@ -315,7 +315,7 @@ HOW TO WRITE
 1. No generic filler. Every sentence must teach, ask or direct something specific to this topic.
 2. Plain, correct Nigerian English with British spelling, at the reading level of the class.
 3. Do not repeat the same idea in different sections.
-4. Plain text only: no markdown, no HTML, no LaTeX. Write maths as x², √16, 3/4, 2 × 3, 8 ÷ 2, ≤ and chemistry as H₂O.
+4. Plain text only: no markdown, no HTML, no LaTeX. Write maths as x², √16, 3/4, 2 × 3, 8 ÷ 2, ≤ and chemistry as H₂O. Write a mixed number as the whole number, a space and the fraction: 2 1/2 and 3 3/4, never 2 (1/2), which reads as a multiplication. Never use _ or ^ for a subscript or a power: write log₄ 16, x² and aⁿ, and where no such character exists (a letter as the base of a logarithm, a fractional power) say it in words, such as "log of y to the base a" or "27 to the power 1/3".
 5. Check every calculation twice. In a worked example show every step and write the answer last.
 6. The evaluation and the assignment test only what this lesson taught.
 7. Use Nigerian names, places, money (naira), foods, markets and everyday situations in examples.
@@ -461,7 +461,7 @@ function collectCheckItems(note) {
 }
 
 const CHECK_SYSTEM =
-  "You are a careful mathematics and science teacher checking problems. Solve every problem yourself, independently and carefully, before you answer. Work step by step in workings, check your arithmetic, then give only the final answer in finalAnswer. If an item is not a calculation (it asks you to define, explain, list or describe), leave both fields empty. Return only the JSON.";
+  "You are a careful mathematics and science teacher checking problems. Solve every problem yourself, independently and carefully, before you answer. Work step by step in workings, check your arithmetic, then give only the final answer in finalAnswer. A mixed number such as 2 1/2 or 2 (1/2) means the whole number plus the fraction: two and a half. If an item is not a calculation (it asks you to define, explain, list or describe), leave both fields empty. Return only the JSON.";
 
 const FIX_SYSTEM =
   "You are a careful mathematics and science teacher correcting a lesson note. For each problem below, the note's answer and an independent solver's answer disagree. Solve the problem again very carefully, step by step, and check the result by substituting back or by estimating. Return the correct working and final answer. If the note's answer was right, keep it.";

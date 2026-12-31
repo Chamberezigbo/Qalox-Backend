@@ -144,6 +144,11 @@ describe("generate: a note that passes the checks first time", () => {
     expect(system).toContain("decides WHICH topic and sub-topic this lesson covers");
     expect(system).toContain("Never invent syllabus items, textbook titles");
     expect(system).toContain("SS 2, students of about 16");
+    // The document numbers the working and mixed numbers have one spelling, so the AI is told both.
+    expect(system).toContain("no numbers or \"Step\" label");
+    expect(system).toContain("never 2 (1/2), which reads as a multiplication");
+    // Subscripts and powers are written with their own characters, not with _ and ^ (the screen showed "log_4 16").
+    expect(system).toContain("Never use _ or ^ for a subscript or a power: write log₄ 16, x² and aⁿ");
 
     const sent = textOf(calls[0]);
     expect(sent).toContain("- Week: 5");

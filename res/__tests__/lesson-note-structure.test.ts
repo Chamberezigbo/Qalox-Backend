@@ -55,6 +55,25 @@ describe("cleanItems", () => {
   });
 });
 
+describe("the working of a worked example", () => {
+  const stepsOf = (steps: unknown) =>
+    Structure.normalizeStructuredNote({ presentation: [{ heading: "H", examples: [{ problem: "P", steps, answer: "A" }] }] })
+      .presentation[0].examples[0].steps;
+
+  it("loses the 'Step 1:' label the AI wrote, because the document numbers the lines itself", () => {
+    expect(stepsOf(["Step 1: Add the numerators.", "2. Step 2: Simplify.", "step 3 - Write the answer.", "STEP 4) Check."])).toEqual([
+      "Add the numerators.",
+      "Simplify.",
+      "Write the answer.",
+      "Check.",
+    ]);
+  });
+
+  it("keeps a line that only looks like a label, and a line that is nothing but one", () => {
+    expect(stepsOf(["Step 2 + 3 = 5", "3.5 cm is the length", "Step 1:"])).toEqual(["Step 2 + 3 = 5", "3.5 cm is the length", "Step 1:"]);
+  });
+});
+
 describe("dates and weeks", () => {
   it("accepts only real calendar dates", () => {
     expect(Structure.isIsoDate("2026-12-28")).toBe(true);

@@ -388,6 +388,20 @@ describe("extractNumbers and answersAgree", () => {
     expect(Validator.extractNumbers("no numbers here")).toEqual([]);
   });
 
+  it("reads a mixed number whose fraction is in brackets, as the AI sometimes writes it", () => {
+    expect(Validator.extractNumbers("5 (3/4)")).toEqual([5.75]);
+    expect(Validator.extractNumbers("Result: 3 (1/4) metres")).toEqual([3.25]);
+    expect(Validator.extractNumbers("-2 ( 1 / 2 )")).toEqual([-2.5]);
+    // A bracket holding anything but a fraction is not part of the number.
+    expect(Validator.extractNumbers("5 (cm)")).toEqual([5]);
+  });
+
+  it("does not call two spellings of the same mixed number a disagreement", () => {
+    expect(Validator.answersAgree("3 (3/4)", "3 3/4")).toBe(true);
+    expect(Validator.answersAgree("5 (3/4)", "23/4")).toBe(true);
+    expect(Validator.answersAgree("3 (3/4)", "3 1/4")).toBe(false);
+  });
+
   it("says two answers agree when they name the same number in different forms", () => {
     expect(Validator.answersAgree("1 5/12", "17/12")).toBe(true);
     expect(Validator.answersAgree("0.75", "3/4")).toBe(true);

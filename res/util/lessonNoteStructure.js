@@ -145,11 +145,17 @@ function normalizeSchemeMatch(raw) {
   };
 }
 
+/**
+ * The lines of a worked example are numbered by the document, so a "Step 3:" the AI wrote in front of one would be
+ * printed after the document's own number ("3. Step 3: ..."). A line that is nothing but that label is kept as it was.
+ */
+const stripStepLabel = (s) => s.replace(/^\s*step\s*\d{1,2}\s*[:.)\u2013-]\s*/i, "").trim() || s;
+
 function normalizeExample(raw) {
   if (!raw || typeof raw !== "object") return null;
   const example = {
     problem: cleanText(raw.problem, LIMITS.item),
-    steps: cleanItems(raw.steps, LIMITS.exampleSteps, LIMITS.item),
+    steps: cleanItems(raw.steps, LIMITS.exampleSteps, LIMITS.item).map(stripStepLabel),
     answer: cleanText(raw.answer, LIMITS.item),
   };
   return example.problem || example.steps.length || example.answer ? example : null;
