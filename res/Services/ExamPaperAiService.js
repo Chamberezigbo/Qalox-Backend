@@ -11,6 +11,12 @@ const PAPER_MAX_OUTPUT_TOKENS = 8192;
 const IMAGE_REQUEST_TIMEOUT_MS = 90000;
 const DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image";
 
+// What each mark of a theory answer or part is given for.
+const MARKING_POINTS_SCHEMA = {
+  type: "array",
+  items: { type: "object", properties: { point: { type: "string" }, marks: { type: "number" } }, required: ["point", "marks"] },
+};
+
 const QUESTION_SCHEMA = {
   type: "object",
   properties: {
@@ -19,6 +25,22 @@ const QUESTION_SCHEMA = {
     options: { type: "array", items: { type: "string" } },
     answer: { type: "string" },
     marks: { type: "number" },
+    // Kept as given when a paper that was set up from a configuration is changed: the topic, the sub-objective
+    // format, other acceptable answers, how the marks are earned, the parts of a structured question, and
+    // whether the marking scheme still needs checking.
+    topic: { type: "string" },
+    format: { type: "string" },
+    alternatives: { type: "array", items: { type: "string" } },
+    markingPoints: MARKING_POINTS_SCHEMA,
+    parts: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { label: { type: "string" }, text: { type: "string" }, marks: { type: "number" }, answer: { type: "string" }, markingPoints: MARKING_POINTS_SCHEMA },
+        required: ["text", "marks"],
+      },
+    },
+    needsSchemeReview: { type: "boolean" },
     // Ask for a diagram to be drawn for this question.
     imagePrompt: { type: "string" },
     // Use the Nth image the teacher attached to THIS message (1 = the first).
@@ -54,9 +76,11 @@ const TURN_SCHEMA = {
             type: "object",
             properties: {
               id: { type: "string" },
-              type: { type: "string", enum: ["objective", "theory"] },
+              type: { type: "string", enum: ["objective", "sub_objective", "theory"] },
               title: { type: "string" },
               instructions: { type: "string" },
+              // "Answer any N": how many of the section's questions a student answers.
+              answerCount: { type: "integer" },
               questions: { type: "array", items: QUESTION_SCHEMA },
             },
             required: ["type", "questions"],
@@ -83,6 +107,8 @@ How to work:
 - PRINT LAYOUT: the printed paper has exactly five switches, in "layout": showNameDate (the Name and Date lines at the top), answerLines (the writing lines under each theory question), showMarks (the [n marks] label on each question), showHeader (the school logo and name at the top) and compact (objective questions print in two columns with tight spacing, fitting 20 or more questions on a page; turn it on when asked to fit more questions per page or save paper, off to go back to the roomy layout). To remove or bring back any of these, return the paper with "layout" updated (false removes it, true shows it) and keep every question as it was. You CANNOT change any other part of the print design (fonts, sizes, spacing, page layout, colours); if asked, say plainly that you cannot, and do not pretend you did.
 - Whenever you change ANYTHING about the paper (questions, instructions, marks, layout), you MUST return the whole paper. A reply that says something changed without the paper attached changes nothing.
 - Never put question numbers ("1.") or option letters ("A.") inside a question's "text" or an option; the printout adds them.
+- SUB-OBJECTIVE sections (type "sub_objective") hold short-answer questions: fill in the gaps, true or false, matching, completion, identification, one-word. Each has an "answer" and, optionally, "alternatives" (other acceptable answers).
+- If the paper was set up by the teacher's CONFIGURATION (you will see sections of questions that carry "topic", "markingPoints" or "parts"), its structure is fixed. Keep the number of questions of each type, each question's marks, and each question's parts unless the teacher asks you in so many words to change them. When you change a question, update its "answer" and "markingPoints" to match: the marking points of a question (or of each part) must add up to its marks.
 - Never claim to have done something you did not put in the paper. Keep "reply" short (under 80 words), plain text, no markdown. Say what you did and offer one useful next step.
 
 Return only the requested JSON: reply, and paper when you wrote or changed it.${
@@ -111,7 +137,10 @@ async function chatTurn({ history, paper, images = [], className, subjectName, t
 
   // The paper as it stands, so edits are made to THIS paper and ids can be kept.
   const last = contents[contents.length - 1];
-  last.parts.unshift({ text: `CURRENT PAPER:\n${paper ? JSON.stringify(paper) : "(none yet)"}\n\nTEACHER'S MESSAGE:\n` });
+  // The configuration and the topic spread are the teacher's record of what was set up: they are kept by the
+  // server and not shown to the AI, which would only have to return them.
+  const shown = paper ? (({ config, blueprint, ...rest }) => rest)(paper) : null;
+  last.parts.unshift({ text: `CURRENT PAPER:\n${shown ? JSON.stringify(shown) : "(none yet)"}\n\nTEACHER'S MESSAGE:\n` });
 
   const json = await Gemini.callGemini({
     systemInstruction: { parts: [{ text: system }] },

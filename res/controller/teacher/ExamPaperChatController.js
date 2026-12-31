@@ -5,11 +5,16 @@ const logger = require("../../config/logger");
 const AiCreditService = require("../../Services/AiCreditService");
 const GeminiTextService = require("../../Services/GeminiTextService");
 const ExamPaperAi = require("../../Services/ExamPaperAiService");
+const ExamGenerator = require("../../Services/ExamGenerator");
 const r2 = require("../../Services/R2Service");
 const { classDisplayName } = require("../../util/classLabel");
 const { normalizePaper, parsePaper, questionCount, imagePrefix, newId, LIMITS } = require("../../util/examPaper");
 const { buildExamPaperPdf } = require("../../util/examPaperPdf");
 const { buildExamPaperDocx } = require("../../util/examPaperDocx");
+const { buildMarkingSchemePdf, buildMarkingSchemeDocx } = require("../../util/markingScheme");
+const { validateConfig, buildBlueprint, TYPE_LABELS } = require("../../util/examConfig");
+const { verifyPaper } = require("../../util/examVerify");
+const { extractSchemeTopics } = require("../../util/schemeOutline");
 const { loadImage } = require("../../util/reportCardPdf");
 const { resolveBranding } = require("../../util/campusBranding");
 const { schoolMediaUrl } = require("../public/publicController");
@@ -71,23 +76,29 @@ async function loadContext(schoolId, chat) {
   const [cls, subject, term] = await Promise.all([
     prisma.class.findFirst({ where: { id: chat.classId, schoolId }, select: { name: true, customName: true, campusId: true } }),
     prisma.subject.findFirst({ where: { id: chat.subjectId, schoolId }, select: { name: true } }),
-    prisma.academicTerm.findFirst({ where: { schoolId, isActive: true }, select: { id: true, name: true }, orderBy: { createdAt: "desc" } }),
+    prisma.academicTerm.findFirst({ where: { schoolId, isActive: true }, select: { id: true, name: true, session: { select: { name: true } } }, orderBy: { createdAt: "desc" } }),
   ]);
   // The scheme of work is optional: used when there is a readable one for this term.
   let schemeExcerpt = null;
+  let schemeText = null;
   if (term) {
     const row = await prisma.schemeOfWork.findFirst({
       where: { schoolId, classId: chat.classId, subjectId: chat.subjectId, academicTermId: term.id, status: "active", extractedTextStatus: "ready" },
       select: { extractedText: true },
     });
-    if (row?.extractedText) schemeExcerpt = GeminiTextService.buildContextExcerpt(row.extractedText, undefined) || null;
+    if (row?.extractedText) {
+      schemeText = row.extractedText;
+      schemeExcerpt = GeminiTextService.buildContextExcerpt(row.extractedText, undefined) || null;
+    }
   }
   return {
     className: cls ? classDisplayName(cls.name, cls.customName) : "",
     campusId: cls?.campusId ?? null,
     subjectName: subject?.name ?? "",
     termName: term?.name ?? null,
+    sessionName: term?.session?.name ?? null,
     schemeExcerpt,
+    schemeText,
   };
 }
 
@@ -236,7 +247,9 @@ exports.get = async (req, res, next) => {
         className: ctx.className,
         subjectName: ctx.subjectName,
         termName: ctx.termName,
+        sessionName: ctx.sessionName,
         usesSchemeOfWork: !!ctx.schemeExcerpt,
+        schemeTopics: ctx.schemeText ? extractSchemeTopics(ctx.schemeText) : [],
         messages: shaped,
         paper: await withUrls(parsePaper(chat.paperJson)),
       },
@@ -406,18 +419,44 @@ exports.sendMessage = async (req, res, next) => {
   }
 };
 
-/** PATCH /api/teacher/exam-papers/:id/paper  Body: { paper } — the teacher's own edits. */
+/** What a student reads in a question: if this changes, the marking scheme may no longer fit. */
+const questionKey = (q) =>
+  JSON.stringify([q.text, (q.options ?? []).map((o) => o.text), (q.parts ?? []).map((p) => [p.text, p.marks]), q.markingPoints || q.parts ? q.marks : null]);
+/** What the marking scheme says: if this changes, the teacher has already updated it. */
+const schemeKey = (q) => JSON.stringify([q.answer, q.alternatives ?? [], q.markingPoints ?? [], (q.parts ?? []).map((p) => [p.answer, p.markingPoints])]);
+
+/**
+ * A teacher who changes a question but not its answer may have left the marking scheme out of date, so the question
+ * is marked "check". Changing the answer or its marking points clears the mark; so does the teacher saying it was
+ * checked (`reviewedIds`). Questions the teacher did not touch keep whatever mark they had.
+ */
+function flagSchemeReviews(previous, next, reviewedIds = []) {
+  if (!previous) return;
+  const before = new Map(previous.sections.flatMap((s) => s.questions.map((q) => [q.id, q])));
+  for (const section of next.sections) {
+    for (const q of section.questions) {
+      const old = before.get(q.id);
+      if (!old) continue;
+      if (reviewedIds.includes(q.id) || schemeKey(old) !== schemeKey(q)) delete q.needsSchemeReview;
+      else if (questionKey(old) !== questionKey(q) || old.needsSchemeReview) q.needsSchemeReview = true;
+    }
+  }
+}
+
+/** PATCH /api/teacher/exam-papers/:id/paper  Body: { paper, reviewed?: string[] } — the teacher's own edits. */
 exports.savePaper = async (req, res, next) => {
   try {
     const chat = await loadChat(req);
     if (!req.body?.paper || typeof req.body.paper !== "object") {
       throw new ChatError(400, "The paper is missing", "INVALID_REQUEST");
     }
+    const previous = parsePaper(chat.paperJson);
     const { paper } = normalizePaper(req.body.paper, {
       imagePrefix: imagePrefix(chat.schoolId, chat.id),
-      previous: parsePaper(chat.paperJson),
+      previous,
       fallbackTitle: chat.title,
     });
+    flagSchemeReviews(previous, paper, Array.isArray(req.body.reviewed) ? req.body.reviewed.filter((id) => typeof id === "string") : []);
     await prisma.examPaperChat.update({ where: { id: chat.id }, data: { paperJson: JSON.stringify(paper), title: paper.title.slice(0, 255) } });
     res.json({ success: true, data: { paper: await withUrls(paper) } });
   } catch (error) {
@@ -492,6 +531,193 @@ exports.docx = async (req, res, next) => {
     const { paper, print } = await loadPrintable(req);
     const buffer = await buildExamPaperDocx(paper, print);
     sendDocx(res, buffer, `${paper.title}${print.answers ? "-answers" : ""}`);
+  } catch (error) {
+    fail(error, res, next);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Examination configuration: the teacher fixes the structure, the AI writes the questions
+// ---------------------------------------------------------------------------
+
+/** "20 objective (1 mark each), 10 sub-objective ..., in all 35 questions and 60 marks", for the chat history. */
+function describeConfig(checked) {
+  const parts = checked.summary.sections.map((s) => {
+    const marks = new Set(checked.spec.find((x) => x.type === s.type).questions.map((q) => q.marks));
+    const each = marks.size === 1 ? ` (${[...marks][0]} mark${[...marks][0] === 1 ? "" : "s"} each)` : "";
+    return `${s.count} ${TYPE_LABELS[s.type].toLowerCase()}${each}`;
+  });
+  return `${parts.join(", ")}: ${checked.summary.totalQuestions} questions and ${checked.summary.totalMarks} marks in all.`;
+}
+
+/** What a configuration needs beyond the numbers: something to base the questions on. */
+function topicProblem(ctx, config) {
+  if (ctx.schemeExcerpt || config.topics.length > 0) return null;
+  return { field: "topics", message: "Choose at least one topic, or upload a scheme of work for this class and subject so the questions have something to be written from." };
+}
+
+/**
+ * POST /api/teacher/exam-papers/:id/config/check   Body: { config }
+ * Works out the totals, the topic spread and the credits for a configuration, and says what is wrong with
+ * it. Spends nothing: no AI is used.
+ */
+exports.checkConfig = async (req, res, next) => {
+  try {
+    const chat = await loadChat(req);
+    const ctx = await loadContext(req.schoolId, chat);
+    const checked = validateConfig(req.body?.config);
+    const errors = [...checked.errors];
+    const missing = topicProblem(ctx, checked.config);
+    if (missing) errors.push(missing);
+
+    const blueprint = buildBlueprint(checked.spec, checked.config.topics);
+    const estimate = ExamGenerator.estimate(checked.spec, { schemeChars: ctx.schemeExcerpt?.length ?? 0 });
+    res.json({
+      success: true,
+      data: {
+        valid: errors.length === 0,
+        errors,
+        config: checked.config,
+        summary: checked.summary,
+        blueprint: blueprint.distribution,
+        credits: {
+          typical: AiCreditService.creditsForTokens(estimate.typical),
+          held: AiCreditService.creditsForTokens(estimate.reservation),
+        },
+      },
+    });
+  } catch (error) {
+    fail(error, res, next);
+  }
+};
+
+/**
+ * POST /api/teacher/exam-papers/:id/generate   Body: { config, replace? }
+ *
+ * Writes the examination the configuration describes, exactly. The structure comes from the teacher's
+ * configuration and nowhere else; the AI only writes the questions for it. The paper is checked against the
+ * configuration before it is saved, and if it cannot be made to match nothing is saved and nothing is charged.
+ */
+exports.generate = async (req, res, next) => {
+  try {
+    const chat = await loadChat(req);
+    const ctx = await loadContext(req.schoolId, chat);
+
+    const checked = validateConfig(req.body?.config);
+    const problems = [...checked.errors];
+    const missing = topicProblem(ctx, checked.config);
+    if (missing) problems.push(missing);
+    if (problems.length > 0) throw new ChatError(400, problems[0].message, "INVALID_CONFIG", { errors: problems });
+
+    const previous = parsePaper(chat.paperJson);
+    if (previous && questionCount(previous) > 0 && req.body?.replace !== true) {
+      throw new ChatError(409, "This paper already has questions. Generating again replaces them.", "PAPER_EXISTS");
+    }
+
+    const blueprint = buildBlueprint(checked.spec, checked.config.topics);
+    const estimate = ExamGenerator.estimate(checked.spec, { schemeChars: ctx.schemeExcerpt?.length ?? 0 });
+    const { reserved } = await AiCreditService.reserveCredits(req.schoolId, AiCreditService.creditsForTokens(estimate.reservation));
+
+    const usage = { inputTokens: 0, outputTokens: 0 };
+    const refund = () =>
+      AiCreditService.refundCredits(req.schoolId, reserved).catch((e) =>
+        logger.error("[EXAM_PAPER] Refund failed — school may be over-charged", { schoolId: req.schoolId, reserved, error: e.message })
+      );
+
+    let generated;
+    try {
+      generated = await ExamGenerator.generate({
+        spec: checked.spec,
+        config: checked.config,
+        assignments: blueprint.assignments,
+        context: { className: ctx.className, subjectName: ctx.subjectName, termName: ctx.termName, schemeExcerpt: ctx.schemeExcerpt },
+        addUsage: (u) => {
+          usage.inputTokens += u.inputTokens || 0;
+          usage.outputTokens += u.outputTokens || 0;
+        },
+      });
+    } catch (error) {
+      await refund();
+      if (error instanceof ExamGenerator.ExamGenerationError) {
+        throw new ChatError(422, error.message, "EXAM_CONFIG_NOT_MET", { problems: error.problems });
+      }
+      throw new ChatError(502, error.message, "AI_FAILED");
+    }
+
+    const title = `${ctx.subjectName} ${checked.config.examType || "Examination"} — ${ctx.className}`.slice(0, LIMITS.titleChars);
+    const { paper } = normalizePaper(
+      {
+        title,
+        instructions: "",
+        durationMinutes: checked.config.durationMinutes,
+        layout: previous?.layout,
+        config: checked.config,
+        blueprint: blueprint.distribution,
+        sections: generated.paper.sections,
+      },
+      { imagePrefix: imagePrefix(chat.schoolId, chat.id), previous: null, fallbackTitle: chat.title }
+    );
+
+    // The paper is looked at once more, as it will be stored, against what the teacher asked for.
+    const verified = verifyPaper(paper, checked);
+    if (!verified.ok) {
+      await refund();
+      logger.error("[EXAM_PAPER] A generated paper did not match its configuration", { chatId: chat.id, problems: verified.problems });
+      throw new ChatError(422, "The paper did not match your configuration, so it was not saved and nothing was charged. Please try again.", "EXAM_CONFIG_NOT_MET", {
+        problems: verified.problems.map((problem) => ({ problem })),
+      });
+    }
+
+    const { charged } = await AiCreditService.trueUpCredits(req.schoolId, reserved, usage);
+
+    const oldImages = (previous?.sections ?? []).flatMap((s) => s.questions.map((q) => q.imageKey).filter(Boolean));
+    await prisma.examPaperChat.update({ where: { id: chat.id }, data: { paperJson: JSON.stringify(paper), title: paper.title.slice(0, 255) } });
+    await Promise.all(oldImages.map((k) => r2.deleteObject(k).catch(() => null)));
+
+    const notes = [];
+    if (generated.flagged.length > 0) {
+      notes.push(
+        `${generated.flagged.length} question${generated.flagged.length === 1 ? " had" : "s had"} marking points that did not add up to the marks, so they were adjusted. ${generated.flagged.length === 1 ? "It is" : "They are"} marked "check" in the marking scheme.`
+      );
+    }
+    const reply = `Wrote the paper from your configuration: ${describeConfig(checked)}${notes.length ? `\n\n${notes.join("\n")}` : ""}`;
+    await prisma.examPaperChatMessage.createMany({
+      data: [
+        { chatId: chat.id, role: "user", content: `Set up the examination: ${describeConfig(checked)}` },
+        { chatId: chat.id, role: "model", content: reply, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, creditsCharged: charged },
+      ],
+    });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        paper: await withUrls(paper),
+        summary: checked.summary,
+        reply,
+        notes,
+        creditsCharged: charged,
+      },
+    });
+  } catch (error) {
+    fail(error, res, next);
+  }
+};
+
+/** GET /api/teacher/exam-papers/:id/marking-scheme.pdf */
+exports.markingSchemePdf = async (req, res, next) => {
+  try {
+    const { paper, print } = await loadPrintable(req);
+    sendPdf(res, await buildMarkingSchemePdf(paper, print), `${paper.title}-marking-scheme`, { inline: req.query.inline === "1" });
+  } catch (error) {
+    fail(error, res, next);
+  }
+};
+
+/** GET /api/teacher/exam-papers/:id/marking-scheme.docx */
+exports.markingSchemeDocx = async (req, res, next) => {
+  try {
+    const { paper, print } = await loadPrintable(req);
+    sendDocx(res, await buildMarkingSchemeDocx(paper, print), `${paper.title}-marking-scheme`);
   } catch (error) {
     fail(error, res, next);
   }

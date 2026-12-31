@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { SUB_FORMATS, PART_LABELS, validateConfig, sectionMarks } = require("./examConfig");
 
 /**
  * The exam paper a teacher builds with the AI, kept as one JSON document.
@@ -20,9 +21,26 @@ const LIMITS = {
   images: 12,
 };
 
-const SECTION_TYPES = ["objective", "theory"];
+const SECTION_TYPES = ["objective", "sub_objective", "theory"];
 
 const newId = (prefix) => `${prefix}_${crypto.randomBytes(4).toString("hex")}`;
+
+/** A list of short texts: trimmed, empties dropped, capped. */
+const cleanList = (list, max, chars) => (Array.isArray(list) ? list.map((x) => clean(x, chars)).filter(Boolean).slice(0, max) : []);
+
+/** Marking points: what each mark is given for. */
+const cleanPoints = (points) =>
+  (Array.isArray(points) ? points : [])
+    .slice(0, 12)
+    .map((p) => ({ point: clean(typeof p === "string" ? p : p?.point, 500), marks: toMarks(typeof p === "object" ? p?.marks : 0, 0) }))
+    .filter((p) => p.point);
+
+/** How the topics were spread over the paper, as the teacher saw it before generating. */
+const cleanBlueprint = (rows) =>
+  (Array.isArray(rows) ? rows : []).slice(0, 20).map((r) => {
+    const n = (v) => (Number.isInteger(v) && v >= 0 && v <= 100 ? v : 0);
+    return { topic: clean(r?.topic, 200), objective: n(r?.objective), sub_objective: n(r?.sub_objective), theory: n(r?.theory), total: n(r?.total) };
+  }).filter((r) => r.topic);
 
 const clean = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
 
@@ -99,8 +117,13 @@ function normalizePaper(raw, { imagePrefix: prefix, previous = null, fallbackTit
       const question = {
         id: uniqueId(q?.id, "q"),
         text,
-        marks: toMarks(q?.marks, type === "objective" ? 1 : 5),
+        marks: toMarks(q?.marks, type === "objective" ? 1 : type === "sub_objective" ? 2 : 5),
       };
+      const topic = clean(q?.topic, 200);
+      if (topic) question.topic = topic;
+      // Set by the application when a teacher changes a question but not its answer: the marking scheme
+      // may no longer fit, and the teacher is asked to look at it.
+      if (q?.needsSchemeReview === true) question.needsSchemeReview = true;
 
       if (type === "objective") {
         const options = (Array.isArray(q?.options) ? q.options : [])
@@ -114,6 +137,28 @@ function normalizePaper(raw, { imagePrefix: prefix, previous = null, fallbackTit
         question.answer = options.some((o) => o.label === answer) ? answer : "";
       } else {
         question.answer = clean(q?.answer, LIMITS.textChars);
+        const alternatives = cleanList(q?.alternatives, 6, 300);
+        if (alternatives.length) question.alternatives = alternatives;
+        const points = cleanPoints(q?.markingPoints);
+        if (points.length) question.markingPoints = points;
+        if (type === "sub_objective" && SUB_FORMATS.includes(q?.format)) question.format = q.format;
+
+        // A theory question may be split into parts, (a), (b), (c). It is then worth the sum of its parts,
+        // worked out here: the AI's or the browser's own total for it is not used.
+        const parts = type === "theory" && Array.isArray(q?.parts)
+          ? q.parts.slice(0, PART_LABELS.length).map((p, i) => ({
+              label: PART_LABELS[i],
+              text: stripQuestionNumber(clean(p?.text, LIMITS.textChars)),
+              marks: toMarks(p?.marks, 0),
+              answer: clean(p?.answer, LIMITS.textChars),
+              markingPoints: cleanPoints(p?.markingPoints),
+            })).filter((p) => p.text)
+          : [];
+        if (parts.length > 0) {
+          question.parts = parts.map((p, i) => ({ ...p, label: PART_LABELS[i] }));
+          const sum = question.parts.reduce((n, p) => n + p.marks, 0);
+          if (sum > 0) question.marks = Math.min(sum, LIMITS.marks);
+        }
       }
 
       if (imageOk(q?.imageKey) && imageCount < LIMITS.images) {
@@ -123,17 +168,31 @@ function normalizePaper(raw, { imagePrefix: prefix, previous = null, fallbackTit
       questions.push(question);
     }
 
+    // "Answer any 3": how many of a section's questions a student answers. Only a real choice is kept.
+    const asked = Number(s?.answerCount);
+    const answerCount = Number.isInteger(asked) && asked >= 1 && asked < questions.length ? asked : null;
+
+    const names = { objective: "Objective", sub_objective: "Sub-objective", theory: "Theory" };
     return {
       id: uniqueId(s?.id, "s"),
       type,
-      title: clean(s?.title, LIMITS.titleChars) || (type === "objective" ? `Section ${String.fromCharCode(65 + si)}: Objective` : `Section ${String.fromCharCode(65 + si)}: Theory`),
+      title: clean(s?.title, LIMITS.titleChars) || `Section ${String.fromCharCode(65 + si)}: ${names[type]}`,
       instructions: stripInstructionsLabel(clean(s?.instructions, LIMITS.instructionChars)),
+      ...(answerCount !== null ? { answerCount } : {}),
       questions,
     };
   });
 
-  const totalMarks = sections.reduce((sum, s) => sum + s.questions.reduce((n, q) => n + q.marks, 0), 0);
+  // The most a student can score: where they choose which questions to answer, only the best ones count.
+  const totalMarks = sections.reduce((sum, s) => sum + sectionMarks(s.questions, s.answerCount ?? null), 0);
   const duration = Math.round(Number(input.durationMinutes));
+
+  // What the teacher configured before generating, and how the topics were spread. Kept with the paper
+  // so it can be shown again; rebuilt through the same checker, so nothing unchecked is stored.
+  const configIn = input.config ?? previous?.config;
+  const checked = configIn ? validateConfig(configIn) : null;
+  const config = checked?.ok ? checked.config : null;
+  const blueprint = cleanBlueprint(input.blueprint ?? previous?.blueprint);
 
   return {
     paper: {
@@ -143,6 +202,8 @@ function normalizePaper(raw, { imagePrefix: prefix, previous = null, fallbackTit
       durationMinutes: Number.isFinite(duration) && duration > 0 ? Math.min(duration, 600) : null,
       totalMarks,
       sections,
+      ...(config ? { config } : {}),
+      ...(blueprint.length ? { blueprint } : {}),
     },
     imageCount,
   };

@@ -175,6 +175,36 @@ async function buildExamPaperDocx(paper, ctx) {
             }));
           });
         }
+      } else if (section.type === "sub_objective") {
+        if (ctx.answers) {
+          const accept = q.alternatives?.length ? `   (also accept: ${q.alternatives.join("; ")})` : "";
+          body.push(new Paragraph({ indent: { left: hang }, spacing: { after: 60 }, children: [run(`Answer: ${q.answer}${accept}`, { italics: true, color: MUTED })] }));
+        } else if (layout.answerLines && q.format !== "true_false" && q.format !== "matching") {
+          body.push(new Paragraph({ indent: { left: hang }, spacing: { before: 160 }, border: { bottom: { style: BorderStyle.SINGLE, size: 4, color: LINE, space: 1 } }, children: [] }));
+        }
+      } else if (q.parts?.length) {
+        for (const p of q.parts) {
+          const partMarks = layout.showMarks && p.marks ? `  [${p.marks} mark${p.marks === 1 ? "" : "s"}]` : "";
+          body.push(new Paragraph({
+            keepNext: true,
+            spacing: { before: 80, after: 20 },
+            indent: { left: hang + 120, hanging: 360 },
+            children: [run(`(${p.label})  `, { bold: true }), run(p.text), ...(partMarks ? [run(partMarks, { italics: true, color: MUTED, size: size - 2 })] : [])],
+          }));
+          if (ctx.answers) {
+            body.push(new Paragraph({ indent: { left: hang + 480 }, spacing: { after: 40 }, children: [run(`Answer: ${p.answer}`, { italics: true, color: MUTED })] }));
+          } else if (layout.answerLines) {
+            const lines = layout.compact ? Math.max(1, Math.min(3, Math.round((p.marks || 2) / 2.5))) : Math.max(1, Math.min(6, Math.round((p.marks || 2) / 1.5)));
+            for (let i = 0; i < lines; i++) {
+              body.push(new Paragraph({
+                indent: { left: hang + 120 },
+                spacing: { before: layout.compact ? 120 : 200 },
+                border: { bottom: { style: BorderStyle.SINGLE, size: 4, color: LINE, space: 1 } },
+                children: [],
+              }));
+            }
+          }
+        }
       } else if (ctx.answers && q.answer) {
         body.push(new Paragraph({ indent: { left: hang }, spacing: { after: 60 }, children: [run(`Marking guide: ${q.answer}`, { italics: true, color: MUTED })] }));
       } else if (!ctx.answers && layout.answerLines) {

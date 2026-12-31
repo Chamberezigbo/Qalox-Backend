@@ -254,6 +254,37 @@ async function buildExamPaperPdf(paper, ctx) {
           const correct = ctx.answers && o.label === q.answer;
           doc.font(correct ? "Bold" : "Body").fontSize(10).fillColor(INK).text(`${o.label}.  ${o.text}${correct ? "   (correct)" : ""}`, MARGIN + numberWidth + 8, doc.y, { width: width - numberWidth - 8 });
         }
+      } else if (section.type === "sub_objective") {
+        // A short answer: one line to write on, or the answer and what else is accepted on the teacher's copy.
+        if (ctx.answers) {
+          doc.moveDown(0.15);
+          const accept = q.alternatives?.length ? `   (also accept: ${q.alternatives.join("; ")})` : "";
+          doc.font("Italic").fontSize(9.5).fillColor(MUTED).text(`Answer: ${q.answer}${accept}`, MARGIN + numberWidth, doc.y, { width: width - numberWidth });
+        } else if (layout.answerLines && q.format !== "true_false" && q.format !== "matching") {
+          room(doc, 20);
+          doc.moveTo(MARGIN + numberWidth, doc.y + 14).lineTo(MARGIN + width, doc.y + 14).strokeColor("#d1d5db").lineWidth(0.5).stroke();
+          doc.y += 18;
+        }
+      } else if (q.parts?.length) {
+        // A structured theory question: each part on its own, with its own marks and its own writing space.
+        const partX = MARGIN + numberWidth + 8;
+        const partWidth = width - numberWidth - 8;
+        for (const p of q.parts) {
+          room(doc, 36);
+          const partMarks = layout.showMarks && p.marks ? `   [${p.marks} mark${p.marks === 1 ? "" : "s"}]` : "";
+          doc.font("Body").fontSize(10.5).fillColor(INK).text(`(${p.label})  ${p.text}${partMarks}`, partX, doc.y + 3, { width: partWidth });
+          if (ctx.answers) {
+            doc.font("Italic").fontSize(9.5).fillColor(MUTED).text(`Answer: ${p.answer}`, partX + 14, doc.y, { width: partWidth - 14 });
+          } else if (layout.answerLines) {
+            const gap = layout.compact ? 14 : 18;
+            const lines = layout.compact ? Math.max(1, Math.min(3, Math.round((p.marks || 2) / 2.5))) : Math.max(1, Math.min(6, Math.round((p.marks || 2) / 1.5)));
+            for (let i = 0; i < lines; i++) {
+              room(doc, gap);
+              doc.moveTo(partX, doc.y + gap - 4).lineTo(MARGIN + width, doc.y + gap - 4).strokeColor("#d1d5db").lineWidth(0.5).stroke();
+              doc.y += gap;
+            }
+          }
+        }
       } else if (ctx.answers && q.answer) {
         doc.moveDown(0.15);
         doc.font("Italic").fontSize(9.5).fillColor(MUTED).text(`Marking guide: ${q.answer}`, MARGIN + numberWidth, doc.y, { width: width - numberWidth });

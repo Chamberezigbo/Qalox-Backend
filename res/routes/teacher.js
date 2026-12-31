@@ -156,6 +156,10 @@ router.patch("/exam-papers/:id/paper", teacherAuthMiddleware, examPaperChatContr
 router.post("/exam-papers/:id/images", teacherAuthMiddleware, uploadExamPaperImages.single("image"), examPaperChatController.uploadImage);
 router.get("/exam-papers/:id/paper.pdf", teacherAuthMiddleware, examPaperChatController.pdf);
 router.get("/exam-papers/:id/paper.docx", teacherAuthMiddleware, examPaperChatController.docx);
+router.post("/exam-papers/:id/config/check", teacherAuthMiddleware, examPaperChatController.checkConfig);
+router.post("/exam-papers/:id/generate", teacherAuthMiddleware, examPaperChatController.generate);
+router.get("/exam-papers/:id/marking-scheme.pdf", teacherAuthMiddleware, examPaperChatController.markingSchemePdf);
+router.get("/exam-papers/:id/marking-scheme.docx", teacherAuthMiddleware, examPaperChatController.markingSchemeDocx);
 
 // Multiple-choice tests: generate, review, edit, publish.
 router.post("/tests/generate", teacherAuthMiddleware, testController.generate);
