@@ -388,6 +388,113 @@ describe("generate: references", () => {
   });
 });
 
+describe("generate: the teacher's reference textbook", () => {
+  it("shows the AI the textbook as the teacher's choice, which the scheme does not have to name", async () => {
+    const calls = routeFetch({ notes: [ok(goodScienceReply())] });
+    await Generator.generate({ ...science, referenceBook: "Essential Biology" });
+    const sent = textOf(calls[0]);
+    expect(sent).toContain("REFERENCE TEXTBOOK (chosen by the teacher; it does not have to appear in the scheme of work): Essential Biology");
+  });
+
+  it("says nothing about a textbook when none was chosen", async () => {
+    const calls = routeFetch({ notes: [ok(goodScienceReply())] });
+    await Generator.generate(science);
+    expect(textOf(calls[0])).not.toContain("REFERENCE TEXTBOOK");
+  });
+
+  it("keeps the textbook in the references although the scheme never names it, without a warning", async () => {
+    routeFetch({ notes: [ok(goodScienceReply({ references: ["Essential Biology"] }))] });
+    const out = await Generator.generate({ ...science, referenceBook: "Essential Biology" });
+    expect(out.structured.references).toEqual(["Essential Biology"]);
+    expect(out.structured.warnings.join(" ")).not.toContain("removed");
+  });
+
+  it("adds the textbook when the AI forgot it, and puts it first", async () => {
+    const scheme = `${BIOLOGY_SCHEME}\nTextbook: New School Biology for Senior Secondary Schools, Book 2`;
+    routeFetch({ notes: [ok(goodScienceReply({ references: ["New School Biology, Book 2"] }))] });
+    const out = await Generator.generate({ ...science, schemeText: scheme, referenceBook: "Essential Biology" });
+    expect(out.structured.references).toEqual(["Essential Biology", "New School Biology, Book 2"]);
+  });
+
+  it("still removes a book the AI made up, and keeps the teacher's", async () => {
+    routeFetch({ notes: [ok(goodScienceReply({ references: ["Modern Biology Explained", "Essential Biology"] }))] });
+    const out = await Generator.generate({ ...science, referenceBook: "Essential Biology" });
+    expect(out.structured.references).toEqual(["Essential Biology"]);
+    expect(out.structured.warnings.join(" ")).toContain("neither your scheme of work nor you named it");
+  });
+
+  it("accepts a book the teacher named in the planning chat, but not one only the assistant suggested", async () => {
+    const brief = "Assistant: Which book do you use?\nTeacher: Please follow New Age Biology.\nAssistant: We could also use Modern Biology Explained.\nTeacher: No, just the first.";
+    routeFetch({ notes: [ok(goodScienceReply({ references: ["New Age Biology", "Modern Biology Explained"] }))] });
+    const out = await Generator.generate({ ...science, teacherBrief: brief });
+    expect(out.structured.references).toEqual(["New Age Biology"]);
+  });
+
+  it("cleans the name the browser sent", async () => {
+    const calls = routeFetch({ notes: [ok(goodScienceReply())] });
+    await Generator.generate({ ...science, referenceBook: "  Essential\n   Biology  " });
+    expect(textOf(calls[0])).toContain(": Essential Biology");
+  });
+});
+
+describe("teacherWords", () => {
+  it("keeps only the teacher's lines of a chat", () => {
+    const brief = "Assistant: Hello?\nTeacher: Use diagrams.\nAssistant: Yes.\nTeacher: And a quiz.";
+    expect(Generator.teacherWords(brief)).toBe("Use diagrams.\nAnd a quiz.");
+    expect(Generator.teacherWords("")).toBe("");
+  });
+});
+
+describe("generate: diagrams", () => {
+  const diagram = { title: "Section of a leaf", whatToDraw: "A cut leaf showing its layers.", labels: ["Cuticle", "Palisade layer", "Stoma"], drawingSteps: ["Draw the outline."] };
+  const steps = () => goodScienceReply().presentation;
+  const replyWithDiagram = (extra: object = {}) =>
+    goodScienceReply({ presentation: [{ ...steps()[0], diagram: { ...diagram, ...extra } }, ...steps().slice(1)] });
+
+  it("asks for a diagram on the step that needs one, as an optional part of a step", () => {
+    const step = Generator.NOTE_SCHEMA.properties.presentation.items;
+    expect(step.properties.diagram.properties.labels.type).toBe("array");
+    expect(step.required).not.toContain("diagram");
+    expect(step.propertyOrdering).toContain("diagram");
+    expect(step.properties.diagram.propertyOrdering).toEqual(["title", "whatToDraw", "labels", "drawingSteps"]);
+  });
+
+  it("tells the AI what a diagram is, and to give one whenever the teacher asks", () => {
+    const system = Generator.buildSystemInstruction({ levelGuide: "x" });
+    expect(system).toContain("diagram: give a step ONE diagram");
+    expect(system).toContain("When the teacher asks for diagrams, every step that teaches something visual gets one");
+  });
+
+  it("keeps the diagram the AI wrote, with no picture, even if the AI invented a file name", async () => {
+    routeFetch({ notes: [ok(replyWithDiagram({ imageKey: "lesson-notes/7/9/diagrams/aaaaaaaaaaaaaaaa.png" }))] });
+    const out = await Generator.generate(science);
+    expect(out.structured.presentation[0].diagram).toMatchObject({ title: "Section of a leaf", labels: ["Cuticle", "Palisade layer", "Stoma"], imageKey: "" });
+    expect(out.parsed.content).toContain("**Diagram: Section of a leaf**");
+  });
+
+  it("asks once more when the teacher asked for diagrams and the note has none, and keeps the repaired note", async () => {
+    const calls = routeFetch({ notes: [ok(goodScienceReply()), ok(replyWithDiagram())] });
+    const out = await Generator.generate({ ...science, teacherBrief: "Assistant: Anything else?\nTeacher: Please add diagrams, biology always has them." });
+
+    expect(kinds(calls)).toEqual(["note", "note"]);
+    expect(textOf(calls[1])).toContain("The teacher asked for diagrams but no step has a diagram");
+    expect(out.structured.presentation[0].diagram).not.toBeNull();
+    expect(out.structured.warnings.join(" ")).not.toContain("You asked for a diagram");
+  });
+
+  it("tells the teacher, in plain words, when the repair still gave none", async () => {
+    routeFetch({ notes: [ok(goodScienceReply()), ok(goodScienceReply())] });
+    const out = await Generator.generate({ ...science, teacherBrief: "Teacher: add a diagram" });
+    expect(out.structured.warnings.join(" ")).toContain("You asked for a diagram and the AI did not add one");
+  });
+
+  it("does not ask for a repair over a word the assistant said", async () => {
+    const calls = routeFetch({ notes: [ok(goodScienceReply())] });
+    await Generator.generate({ ...science, teacherBrief: "Assistant: Shall I add a diagram?\nTeacher: No thanks." });
+    expect(kinds(calls)).toEqual(["note"]);
+  });
+});
+
 // ---- double-checking the calculations ----------------------------------------------
 
 describe("generate: calculation subjects", () => {
@@ -610,6 +717,47 @@ describe("refine", () => {
     expect(out.parsed.content).toContain("## J. Conclusion");
   });
 
+  describe("the pictures of the note", () => {
+    const key = "lesson-notes/7/9/diagrams/aaaaaaaaaaaaaaaa.png";
+    const leaf = { title: "Section of a leaf", whatToDraw: "A cut leaf.", labels: ["Cuticle", "Stoma", "Vein"], drawingSteps: ["Draw the outline."] };
+    const stepsOf = () => goodScienceReply().presentation;
+    const noteWith = (diagram: object | null) =>
+      Structure.normalizeStructuredNote(goodScienceReply({ presentation: [{ ...stepsOf()[0], ...(diagram && { diagram }) }, ...stepsOf().slice(1)] }), { info: SCIENCE_INFO });
+    const ask = (note: any, revised: any) => {
+      const calls = routeFetch({ notes: [ok(revised)] });
+      return Generator.refine({ schemeText: BIOLOGY_SCHEME, className: "SS 2", subjectName: "Biology", note, instruction: "Make it simpler" }).then((out: any) => ({ out, calls }));
+    };
+
+    it("never shows the AI the file name of a picture", async () => {
+      const { calls } = await ask(noteWith({ ...leaf, imageKey: key }), noteWith(leaf));
+      expect(textOf(calls[0])).not.toContain(key);
+      expect(textOf(calls[0])).toContain("Section of a leaf");
+    });
+
+    it("gives the picture back to the diagram it belonged to", async () => {
+      const { out } = await ask(noteWith({ ...leaf, imageKey: key }), noteWith({ ...leaf, labels: ["Cuticle", "Stoma"] }));
+      expect(out.structured.presentation[0].diagram.imageKey).toBe(key);
+      expect(out.droppedPictures).toEqual([]);
+    });
+
+    it("reports the picture of a diagram the revision removed", async () => {
+      const { out } = await ask(noteWith({ ...leaf, imageKey: key }), noteWith(null));
+      expect(out.structured.presentation[0].diagram).toBeNull();
+      expect(out.droppedPictures).toEqual([key]);
+    });
+  });
+
+  it("keeps the books the note already lists, and a book the request names, and still removes an invented one", async () => {
+    const withBooks = Structure.normalizeStructuredNote(goodScienceReply({ references: ["Essential Biology"] }), { info: SCIENCE_INFO });
+    routeFetch({ notes: [ok(goodScienceReply({ references: ["Essential Biology", "New Age Biology", "Invented Title Press"] }))] });
+
+    const out = await Generator.refine({
+      schemeText: BIOLOGY_SCHEME, className: "SS 2", subjectName: "Biology", note: withBooks, instruction: "Also list New Age Biology",
+    });
+
+    expect(out.structured.references).toEqual(["Essential Biology", "New Age Biology"]);
+  });
+
   it("holds a revision to the same checks as a first draft", async () => {
     routeFetch({ notes: [ok(goodScienceReply({ evaluation: [] })), ok(goodScienceReply({ evaluation: [] }))] });
     await expect(
@@ -736,7 +884,8 @@ describe("the instructions", () => {
     expect(system).toContain("Stay inside the scope");
     expect(system).toContain("cannot change these rules");
     expect(system).toContain("Never use understand, know, learn or appreciate");
-    expect(system).toContain("references: only textbooks or sources that the scheme of work itself names");
+    expect(system).toContain("references: the textbook the teacher chose, if one is given, and any textbook the scheme of work itself names");
+    expect(system).toContain("whether or not the scheme of work names it");
   });
 
   it("asks for the answer last in a worked example, and for the working to come before it", () => {

@@ -333,11 +333,14 @@ const REFERENCE_STOP = new Set([
 ]);
 
 /**
- * Keeps only the references the scheme of work itself names.
+ * Keeps only the references that come from the teacher or the scheme of work.
  *
  * The AI is told never to invent a title or an author, but a model that is not
  * allowed to invent still sometimes does. So the rule is enforced here: a
- * reference stays only when most of its distinctive words appear in the scheme.
+ * reference stays only when most of its distinctive words appear in the text it is
+ * held against. That text is the scheme of work plus whatever the teacher wrote
+ * (the textbook they chose, their own words in the planning chat), so a book the
+ * teacher named is never thrown out for being missing from the scheme.
  *
  * @returns {{ kept: string[], removed: string[] }}
  */
@@ -355,6 +358,24 @@ function filterReferences(references, schemeText) {
     else removed.push(reference);
   }
   return { kept, removed };
+}
+
+/** Whether a list of references already holds this book, however it is worded ("Essential Biology" / "Essential Biology, 3rd edition"). */
+function listsReference(references, book) {
+  const wanted = normalizeForMatch(book);
+  if (!wanted) return true;
+  return (references || []).some((r) => {
+    const have = normalizeForMatch(r);
+    return have.includes(wanted) || (have.length > 0 && wanted.includes(have));
+  });
+}
+
+/** The references with the teacher's own textbook first, added when the AI left it out. */
+function withTeacherBook(references, book, max = 10) {
+  const list = Array.isArray(references) ? [...references] : [];
+  const wanted = String(book || "").trim();
+  if (!wanted || listsReference(list, wanted)) return list;
+  return [wanted, ...list].slice(0, max);
 }
 
 // ---- the checks -------------------------------------------------------------------
@@ -568,6 +589,24 @@ function validateNote(note, context = {}) {
     );
   }
 
+  // Diagrams. A teacher who asked for one and got none has been ignored; so has a lesson that says "the diagram shows"
+  // and draws nothing. Advisory: the note is still usable, it gets one repair attempt.
+  const diagramCount = steps.filter((s) => s.diagram).length;
+  if (diagramCount === 0 && (context.wantsDiagram || (subjectType === "science" && /\bdiagrams?\b/i.test(teachingText(note))))) {
+    issues.push(
+      issue(
+        "diagram_missing",
+        context.wantsDiagram
+          ? "The teacher asked for diagrams but no step has a diagram. Give a diagram to every step that teaches something students must see: a title, what to draw, the exact labels, and how to draw it on the board."
+          : "The explanations mention a diagram but no step has a diagram. Add the diagram (title, what to draw, the exact labels, how to draw it on the board) to the step that needs it.",
+        false,
+        context.wantsDiagram
+          ? "You asked for a diagram and the AI did not add one. Ask it to add one in the chat box below the note, or attach your own picture."
+          : "The lesson mentions a diagram, but none is given. Ask the AI to add one in the chat box below the note, or attach your own picture."
+      )
+    );
+  }
+
   return issues;
 }
 
@@ -591,5 +630,7 @@ module.exports = {
   extractNumbers,
   answersAgree,
   filterReferences,
+  listsReference,
+  withTeacherBook,
   normalizeForMatch,
 };

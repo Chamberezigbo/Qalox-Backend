@@ -15,6 +15,7 @@ jest.mock("../Services/AiCreditService", () => ({
   reserveCredits: jest.fn(),
   refundCredits: jest.fn(),
   creditsForTokens: jest.fn(() => 59),
+  CREDITS_PER_GENERATED_IMAGE: 80,
 }));
 jest.mock("../Services/AiGenerationWorker", () => ({ processJob: jest.fn(() => Promise.resolve()) }));
 jest.mock("../Services/GeminiTextService", () => ({
@@ -22,6 +23,14 @@ jest.mock("../Services/GeminiTextService", () => ({
   getNoteModel: () => "note-model-x",
 }));
 jest.mock("../util/getAiCreditsAllowanceForSchool", () => ({ getAiCreditsStatusForSchool: jest.fn() }));
+jest.mock("../Services/LessonNoteDiagramService", () => ({
+  storePicture: jest.fn(),
+  linksFor: jest.fn(),
+  deletePictures: jest.fn(),
+  drawPicture: jest.fn(),
+}));
+const mockR2: any = { getObjectBuffer: jest.fn() };
+jest.mock("../Services/R2Service", () => mockR2);
 
 import AiCreditService from "../Services/AiCreditService";
 import AiGenerationWorker from "../Services/AiGenerationWorker";
@@ -30,6 +39,7 @@ const Structure = require("../util/lessonNoteStructure");
 const { BIOLOGY_SCHEME, SCIENCE_INFO, goodScienceReply } = require("./helpers/lessonNoteFixtures");
 
 const credits = AiCreditService as unknown as Record<string, jest.Mock>;
+const pictures = require("../Services/LessonNoteDiagramService") as Record<string, jest.Mock>;
 
 const run = async (handler: any, req: any = {}) => {
   const res: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
@@ -53,6 +63,8 @@ beforeEach(() => {
   mockPrisma.aiGenerationJob.create.mockResolvedValue({ id: "aig_1" });
   mockPrisma.academicTerm.findFirst.mockResolvedValue({ id: 2 });
   mockPrisma.schemeOfWork.findFirst.mockResolvedValue({ id: 5, extractedText: BIOLOGY_SCHEME, extractedTextStatus: "ready" });
+  pictures.linksFor.mockResolvedValue({});
+  pictures.deletePictures.mockResolvedValue(undefined);
 });
 
 describe("generateLessonNote: what must be asked for", () => {
@@ -106,8 +118,19 @@ describe("generateLessonNote: the job it creates", () => {
       weekRange: "Week 5",
       lessonDate: "2026-12-28",
       duration: "40 minutes",
+      referenceBook: "",
     });
     expect(jobData()).toMatchObject({ jobType: "lesson_note", classId: 11, subjectId: 12, academicTermId: 2, schemeOfWorkId: 5, status: "queued" });
+  });
+
+  it("records the textbook the teacher chose, as one clean line, whether or not the scheme names it", async () => {
+    await generate({ ...lesson, referenceBook: "  Essential   Biology\n for SS 2 " });
+    expect(JSON.parse(jobData().inputParamsJson).referenceBook).toBe("Essential Biology for SS 2");
+  });
+
+  it("cuts a textbook name that runs on", async () => {
+    await generate({ ...lesson, referenceBook: "B".repeat(400) });
+    expect(JSON.parse(jobData().inputParamsJson).referenceBook).toHaveLength(150);
   });
 
   it("cleans what the browser sent: an impossible date is dropped, long text is cut, odd types are ignored", async () => {
@@ -455,6 +478,214 @@ describe("updateLessonNote: a note written as sections", () => {
     const { status, body } = await patch({ structured: stored });
     expect(status).toBe(400);
     expect(body.message).toContain("damaged");
+  });
+});
+
+// ---- the pictures of a note's diagrams ---------------------------------------------------
+
+describe("pictures: what a note keeps and what it gives back", () => {
+  const PREFIX = "lesson-notes/7/9/diagrams/";
+  const mine = `${PREFIX}aaaaaaaaaaaaaaaa.png`;
+  const other = "lesson-notes/7/10/diagrams/bbbbbbbbbbbbbbbb.png";
+
+  const steps = goodScienceReply().presentation;
+  const withDiagram = (imageKey: string) => {
+    const note = Structure.normalizeStructuredNote(
+      goodScienceReply({
+        presentation: [{ ...steps[0], diagram: { title: "A leaf", whatToDraw: "A cut leaf.", labels: ["Cuticle", "Palisade layer", "Stoma"], drawingSteps: ["Draw the outline."], imageKey } }, ...steps.slice(1)],
+      }),
+      { info: SCIENCE_INFO }
+    );
+    return note;
+  };
+  const row = (note: any) => ({ id: 9, schoolId: 7, source: "ai_generated", title: "T", content: "c", objectivesJson: "[]", structuredJson: JSON.stringify(note) });
+
+  it("links each picture of the note on read, and only those under the note's own folder", async () => {
+    mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram(mine)));
+    mockPrisma.lessonNoteChat.findFirst.mockResolvedValue(null);
+    pictures.linksFor.mockResolvedValue({ [mine]: "https://files/x" });
+
+    const { body } = await run(controller.getLessonNote, { params: { id: "9" } });
+
+    expect(pictures.linksFor).toHaveBeenCalledWith([mine]);
+    expect(body.data.diagramImages).toEqual({ [mine]: "https://files/x" });
+  });
+
+  it("saves a picture that lives in the note's folder and drops one from anywhere else", async () => {
+    const stored = withDiagram("");
+    mockPrisma.lessonNote.findFirst.mockResolvedValue(row(stored));
+    mockPrisma.lessonNote.update.mockImplementation(async ({ data }: any) => ({ id: 9, ...data }));
+
+    await run(controller.updateLessonNote, { params: { id: "9" }, body: { structured: withDiagram(mine) } });
+    expect(JSON.parse(mockPrisma.lessonNote.update.mock.calls[0][0].data.structuredJson).presentation[0].diagram.imageKey).toBe(mine);
+
+    mockPrisma.lessonNote.update.mockClear();
+    await run(controller.updateLessonNote, { params: { id: "9" }, body: { structured: withDiagram(other) } });
+    expect(JSON.parse(mockPrisma.lessonNote.update.mock.calls[0][0].data.structuredJson).presentation[0].diagram.imageKey).toBe("");
+  });
+
+  it("deletes the files a save no longer uses, after the save, and keeps the ones it still uses", async () => {
+    mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram(mine)));
+    mockPrisma.lessonNote.update.mockImplementation(async ({ data }: any) => ({ id: 9, ...data }));
+
+    // The teacher removed the picture.
+    await run(controller.updateLessonNote, { params: { id: "9" }, body: { structured: withDiagram("") } });
+    expect(pictures.deletePictures).toHaveBeenCalledWith([mine]);
+
+    pictures.deletePictures.mockClear();
+    await run(controller.updateLessonNote, { params: { id: "9" }, body: { structured: withDiagram(mine) } });
+    expect(pictures.deletePictures).not.toHaveBeenCalled();
+  });
+
+  it("does not delete anything when the save itself fails", async () => {
+    mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram(mine)));
+    mockPrisma.lessonNote.update.mockRejectedValue(new Error("db down"));
+
+    const { next } = await run(controller.updateLessonNote, { params: { id: "9" }, body: { structured: withDiagram("") } });
+
+    expect(next).toHaveBeenCalled();
+    expect(pictures.deletePictures).not.toHaveBeenCalled();
+  });
+
+  it("deletes a note's pictures with the note", async () => {
+    mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram(mine)));
+    mockPrisma.lessonNote.delete.mockResolvedValue({});
+
+    await run(controller.deleteLessonNote, { params: { id: "9" } });
+
+    expect(pictures.deletePictures).toHaveBeenCalledWith([mine]);
+  });
+
+  describe("attaching the teacher's own picture", () => {
+    it("stores it under the note's folder and hands back its key and a link, without touching the note", async () => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram("")));
+      pictures.storePicture.mockResolvedValue(mine);
+      pictures.linksFor.mockResolvedValue({ [mine]: "https://files/x" });
+
+      const { status, body } = await run(controller.uploadDiagramImage, { params: { id: "9" }, file: { buffer: Buffer.from("img") } });
+
+      expect(status).toBe(201);
+      expect(pictures.storePicture).toHaveBeenCalledWith(7, 9, expect.any(Buffer));
+      expect(body.data).toEqual({ imageKey: mine, imageUrl: "https://files/x" });
+      expect(mockPrisma.lessonNote.update).not.toHaveBeenCalled();
+    });
+
+    it("asks for a picture when none came, and says so when the file is not one", async () => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram("")));
+      expect((await run(controller.uploadDiagramImage, { params: { id: "9" } })).status).toBe(400);
+
+      pictures.storePicture.mockRejectedValue(new Error("Input buffer contains unsupported image format"));
+      const { status, body } = await run(controller.uploadDiagramImage, { params: { id: "9" }, file: { buffer: Buffer.from("x") } });
+      expect(status).toBe(400);
+      expect(body.message).toContain("could not be read as a picture");
+    });
+
+    it("cannot reach another teacher's note, or one without sections", async () => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue(null);
+      expect((await run(controller.uploadDiagramImage, { params: { id: "9" }, file: { buffer: Buffer.from("x") } })).status).toBe(404);
+
+      mockPrisma.lessonNote.findFirst.mockResolvedValue({ id: 9, schoolId: 7, structuredJson: null });
+      expect((await run(controller.uploadDiagramImage, { params: { id: "9" }, file: { buffer: Buffer.from("x") } })).status).toBe(400);
+    });
+  });
+
+  describe("asking the AI to draw the diagram", () => {
+    const diagram = { title: "A leaf", whatToDraw: "A cut leaf.", labels: ["Cuticle", "Stoma"] };
+
+    beforeEach(() => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram("")));
+    });
+
+    it("holds the flat price, draws from the words on the screen, stores the picture and keeps the charge", async () => {
+      pictures.drawPicture.mockResolvedValue({ buffer: Buffer.from("png") });
+      pictures.storePicture.mockResolvedValue(mine);
+      pictures.linksFor.mockResolvedValue({ [mine]: "https://files/x" });
+
+      const { status, body } = await run(controller.drawDiagramImage, { params: { id: "9" }, body: { ...diagram, imageKey: "lesson-notes/1/1/diagrams/zzzzzzzzzzzzzzzz.png" } });
+
+      expect(status).toBe(201);
+      expect(credits.reserveCredits).toHaveBeenCalledWith(7, 80);
+      expect(pictures.drawPicture.mock.calls[0][0]).toMatchObject({ title: "A leaf", labels: ["Cuticle", "Stoma"], imageKey: "" });
+      expect(body.data).toEqual({ imageKey: mine, imageUrl: "https://files/x", creditsCharged: 59 });
+      expect(credits.refundCredits).not.toHaveBeenCalled();
+    });
+
+    it("gives the whole price back when the AI cannot draw it, and says why", async () => {
+      pictures.drawPicture.mockRejectedValue(new Error("Drawing diagrams is not switched on for this AI account yet. You can still attach your own images."));
+
+      const { status, body } = await run(controller.drawDiagramImage, { params: { id: "9" }, body: diagram });
+
+      expect(status).toBe(502);
+      expect(body.code).toBe("DRAW_FAILED");
+      expect(body.message).toContain("not switched on");
+      expect(credits.refundCredits).toHaveBeenCalledWith(7, 59);
+      expect(pictures.storePicture).not.toHaveBeenCalled();
+    });
+
+    it("gives the price back when the drawn picture cannot be stored", async () => {
+      pictures.drawPicture.mockResolvedValue({ buffer: Buffer.from("png") });
+      pictures.storePicture.mockRejectedValue(new Error("storage down"));
+
+      const { status } = await run(controller.drawDiagramImage, { params: { id: "9" }, body: diagram });
+
+      expect(status).toBe(502);
+      expect(credits.refundCredits).toHaveBeenCalledWith(7, 59);
+    });
+
+    it("refuses to draw a diagram that has no words, before spending anything", async () => {
+      const { status, body } = await run(controller.drawDiagramImage, { params: { id: "9" }, body: { labels: [] } });
+
+      expect(status).toBe(400);
+      expect(body.message).toContain("Describe the diagram first");
+      expect(credits.reserveCredits).not.toHaveBeenCalled();
+    });
+
+    it("reports a school that cannot afford it with the credit message, and draws nothing", async () => {
+      credits.reserveCredits.mockRejectedValue(Object.assign(new Error("Not enough AI credits"), { statusCode: 402 }));
+
+      const { status, body } = await run(controller.drawDiagramImage, { params: { id: "9" }, body: diagram });
+
+      expect(status).toBe(402);
+      expect(body).toMatchObject({ code: "CREDITS", message: "Not enough AI credits" });
+      expect(pictures.drawPicture).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("reading a picture back for the Word download", () => {
+    const fileRes = () => ({ status: jest.fn().mockReturnThis(), json: jest.fn(), send: jest.fn(), set: jest.fn() });
+    const get = async (key: unknown) => {
+      const res: any = fileRes();
+      await controller.getDiagramImageFile({ staffId: 3, schoolId: 7, params: { id: "9" }, query: { key } }, res, jest.fn());
+      return res;
+    };
+
+    beforeEach(() => {
+      mockPrisma.lessonNote.findFirst.mockResolvedValue(row(withDiagram(mine)));
+    });
+
+    it("sends the bytes of a picture in the note's own folder", async () => {
+      mockR2.getObjectBuffer.mockResolvedValue(Buffer.from("png-bytes"));
+      const res = await get(mine);
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.set).toHaveBeenCalledWith("Content-Type", "image/png");
+      expect(res.send).toHaveBeenCalledWith(Buffer.from("png-bytes"));
+    });
+
+    it.each([
+      ["another note's picture", other],
+      ["a path that climbs out of the folder", `${PREFIX}../../10/diagrams/x.png`],
+      ["nothing", ""],
+      ["something that is not text", { $ne: 1 }],
+    ])("refuses %s", async (_label, key) => {
+      const res = await get(key);
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(mockR2.getObjectBuffer).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 when the file is gone", async () => {
+      mockR2.getObjectBuffer.mockRejectedValue(new Error("NoSuchKey"));
+      expect((await get(mine)).status).toHaveBeenCalledWith(404);
+    });
   });
 });
 

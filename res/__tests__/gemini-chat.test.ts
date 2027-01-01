@@ -64,6 +64,19 @@ describe("chatTurn", () => {
     expect(out).toEqual({ reply: "Great.", readyToGenerate: true, usage: { inputTokens: 100, outputTokens: 20 } });
   });
 
+  it("tells the AI that the teacher's own choices are never refused, the textbook first among them", async () => {
+    (global as any).fetch.mockResolvedValue(reply({ reply: "Good.", readyToGenerate: false }));
+
+    await gemini.chatTurn(input);
+
+    const system = JSON.parse((global as any).fetch.mock.calls[0][1].body).systemInstruction.parts[0].text;
+    expect(system).toContain("The teacher's own choices are never refused");
+    expect(system).toContain("any textbook they name, whether or not the scheme of work mentions it");
+    expect(system).toContain("every lesson that needs a picture gets a labelled diagram block");
+    // The scheme still decides the topic.
+    expect(system).toContain("authority on WHICH topic the lesson covers");
+  });
+
   it("reports a reply cut off at the ceiling for what it is", async () => {
     (global as any).fetch.mockResolvedValue({ ok: true, json: async () => ({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: '{"reply":"cut' }] } }] }) });
     await expect(gemini.chatTurn(input)).rejects.toThrow("cut off");

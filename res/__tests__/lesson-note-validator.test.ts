@@ -526,3 +526,69 @@ describe("blockingIssues and describeIssues", () => {
     expect(Validator.teacherMessages(issues)).toEqual(["First thing.", "Second thing."]);
   });
 });
+
+// ---- the teacher's own textbook, and diagrams -----------------------------------------------
+
+describe("filterReferences: the teacher's own words", () => {
+  it("keeps a book the teacher named even though the scheme never does", () => {
+    const sources = `${BIOLOGY_SCHEME}\nEssential Biology`;
+    expect(Validator.filterReferences(["Essential Biology"], sources)).toEqual({ kept: ["Essential Biology"], removed: [] });
+  });
+
+  it("still removes a book nobody named", () => {
+    const sources = `${BIOLOGY_SCHEME}\nEssential Biology`;
+    expect(Validator.filterReferences(["Modern Biology Explained"], sources).removed).toEqual(["Modern Biology Explained"]);
+  });
+});
+
+describe("listsReference and withTeacherBook", () => {
+  it("knows a book however it is worded", () => {
+    expect(Validator.listsReference(["Essential Biology, 3rd edition"], "Essential Biology")).toBe(true);
+    expect(Validator.listsReference(["Essential Biology"], "essential  BIOLOGY for SS2")).toBe(true);
+    expect(Validator.listsReference(["New School Biology"], "Essential Biology")).toBe(false);
+    expect(Validator.listsReference([], "")).toBe(true);
+  });
+
+  it("puts the teacher's book first when the AI left it out, and leaves the list alone when it is there or none was chosen", () => {
+    expect(Validator.withTeacherBook(["New School Biology"], "Essential Biology")).toEqual(["Essential Biology", "New School Biology"]);
+    expect(Validator.withTeacherBook([], "Essential Biology")).toEqual(["Essential Biology"]);
+    expect(Validator.withTeacherBook(["Essential Biology, Book 2"], "Essential Biology")).toEqual(["Essential Biology, Book 2"]);
+    expect(Validator.withTeacherBook(["New School Biology"], "")).toEqual(["New School Biology"]);
+    expect(Validator.withTeacherBook(undefined, "")).toEqual([]);
+  });
+
+  it("never grows the list past its limit", () => {
+    const many = Array.from({ length: 10 }, (_, i) => `Book number ${i}`);
+    expect(Validator.withTeacherBook(many, "Essential Biology", 10)).toHaveLength(10);
+    expect(Validator.withTeacherBook(many, "Essential Biology", 10)[0]).toBe("Essential Biology");
+  });
+});
+
+describe("validateNote: diagrams", () => {
+  const diagram = { title: "A leaf", whatToDraw: "A section through a leaf.", labels: ["Cuticle", "Stoma", "Palisade layer"], drawingSteps: ["Draw the outline."] };
+  const steps = goodScienceReply().presentation;
+  const withDiagram = () => science({ presentation: [{ ...steps[0], diagram }, ...steps.slice(1)] });
+
+  it("asks for a diagram when the teacher asked for one and the note has none", () => {
+    const issues = Validator.validateNote(science(), { ...scienceContext, wantsDiagram: true });
+    const found = issueFor(issues, "diagram_missing");
+    expect(found).toBeDefined();
+    expect(found?.blocking).toBe(false);
+    expect(found?.message).toContain("teacher asked for diagrams");
+    expect(Validator.teacherMessages([found])[0]).toContain("You asked for a diagram");
+  });
+
+  it("is content when the teacher asked and a step has a diagram", () => {
+    expect(codes(Validator.validateNote(withDiagram(), { ...scienceContext, wantsDiagram: true }))).not.toContain("diagram_missing");
+  });
+
+  it("does not ask for a diagram nobody wanted", () => {
+    expect(codes(Validator.validateNote(science(), scienceContext))).not.toContain("diagram_missing");
+  });
+
+  it("notices a science lesson that talks about a diagram it does not give", () => {
+    const talking = science({ presentation: [{ ...steps[0], explanation: `${steps[0].explanation} Look at the diagram on the board and name the parts.` }, ...steps.slice(1)] });
+    expect(codes(Validator.validateNote(talking, scienceContext))).toContain("diagram_missing");
+    expect(Validator.teacherMessages([issueFor(Validator.validateNote(talking, scienceContext), "diagram_missing")!])[0]).toContain("mentions a diagram");
+  });
+});

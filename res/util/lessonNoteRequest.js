@@ -14,7 +14,7 @@ function todayInLagos() {
 
 /**
  * @param {object} [body]
- * @returns {{ topic: string, subTopic: string, weekNumber: number | null, weekRange: string, lessonDate: string | null, duration: string }}
+ * @returns {{ topic: string, subTopic: string, weekNumber: number | null, weekRange: string, lessonDate: string | null, duration: string, referenceBook: string }}
  *   lessonDate is null when none was given (or it was not a real date); callers decide the default.
  */
 function readLessonInput(body) {
@@ -27,6 +27,8 @@ function readLessonInput(body) {
     lessonDate: isIsoDate(b.lessonDate) ? b.lessonDate : null,
     // 50 is the size of the chat table's duration column; a longer text would fail the insert after the AI had been paid.
     duration: cleanText(b.duration, 50),
+    // The textbook the teacher's school uses. One line of plain text, whether or not the scheme of work names it.
+    referenceBook: cleanText(b.referenceBook, 150).replace(/\s+/g, " "),
   };
 }
 

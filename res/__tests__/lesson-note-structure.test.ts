@@ -362,3 +362,136 @@ describe("toLegacyFields and noteTextLength", () => {
     expect(Structure.noteTextLength(Structure.normalizeStructuredNote({ title: "x" }))).toBe(0);
   });
 });
+
+// ---- diagrams -----------------------------------------------------------------------------
+
+describe("a diagram on a step", () => {
+  const leaf = {
+    title: "A leaf",
+    whatToDraw: "A section through a leaf.",
+    labels: ["Cuticle", "1. Palisade layer", "Stoma"],
+    drawingSteps: ["- Draw the outline.", "Add the veins."],
+  };
+  const steps = () => goodScienceReply().presentation;
+  const withDiagram = (diagram: unknown, index = 0) => {
+    const presentation = steps().map((s: object, i: number) => (i === index ? { ...s, diagram } : s));
+    return Structure.normalizeStructuredNote(goodScienceReply({ presentation }), { info: SCIENCE_INFO });
+  };
+
+  it("keeps its words, takes the numbering the AI typed off each item, and starts with no picture", () => {
+    const d = withDiagram(leaf).presentation[0].diagram;
+    expect(d).toEqual({
+      title: "A leaf",
+      whatToDraw: "A section through a leaf.",
+      labels: ["Cuticle", "Palisade layer", "Stoma"],
+      drawingSteps: ["Draw the outline.", "Add the veins."],
+      imageKey: "",
+    });
+  });
+
+  it("is null for a step without one, and for one with nothing in it", () => {
+    expect(note().presentation[0].diagram).toBeNull();
+    expect(withDiagram({ title: "", labels: [], drawingSteps: [] }).presentation[0].diagram).toBeNull();
+    expect(withDiagram("a diagram").presentation[0].diagram).toBeNull();
+    expect(withDiagram(["x"]).presentation[0].diagram).toBeNull();
+  });
+
+  it("counts as something in a step, so a step holding only a diagram is kept", () => {
+    const n = Structure.normalizeStructuredNote(
+      goodScienceReply({ presentation: [{ diagram: leaf }] }),
+      { info: SCIENCE_INFO }
+    );
+    expect(n.presentation).toHaveLength(1);
+  });
+
+  it("limits the labels and the drawing steps", () => {
+    const d = withDiagram({
+      ...leaf,
+      labels: Array.from({ length: 60 }, (_, i) => `Part ${i}`),
+      drawingSteps: Array.from({ length: 60 }, (_, i) => `Do ${i}`),
+    }).presentation[0].diagram;
+    expect(d.labels).toHaveLength(Structure.LIMITS.diagramLabels);
+    expect(d.drawingSteps).toHaveLength(Structure.LIMITS.diagramSteps);
+  });
+
+  it.each([
+    ["a path that climbs", "lesson-notes/1/2/diagrams/../../3/x.png"],
+    ["a web address", "https://evil.example/x.png"],
+    ["spaces", "lesson notes/x.png"],
+    ["a leading slash", "/etc/passwd"],
+    ["an object", { a: 1 }],
+  ])("refuses a picture key that is %s", (_label, imageKey) => {
+    expect(withDiagram({ ...leaf, imageKey }).presentation[0].diagram.imageKey).toBe("");
+  });
+
+  it("keeps a plain storage key", () => {
+    const key = "lesson-notes/7/9/diagrams/aaaaaaaaaaaaaaaa.png";
+    expect(withDiagram({ ...leaf, imageKey: key }).presentation[0].diagram.imageKey).toBe(key);
+  });
+
+  it("is written into the readable copy with its labels and drawing steps", () => {
+    const md = Structure.renderNoteMarkdown(withDiagram(leaf));
+    expect(md).toContain("**Diagram: A leaf**");
+    expect(md).toContain("A section through a leaf.");
+    expect(md).toContain("Label: Cuticle, Palisade layer, Stoma");
+    expect(md).toContain("1. Draw the outline.");
+  });
+});
+
+describe("the pictures of a note", () => {
+  const key = (n: string) => `lesson-notes/7/9/diagrams/${n.repeat(16)}.png`;
+  const build = (diagrams: Array<{ title: string; imageKey?: string } | null>): any => ({
+    presentation: diagrams.map((diagram) => ({ heading: "h", diagram: diagram && { labels: [], drawingSteps: [], whatToDraw: "", imageKey: "", ...diagram } })),
+  });
+
+  it("lists the keys in the order of the steps", () => {
+    expect(Structure.pictureKeys(build([{ title: "A", imageKey: key("a") }, null, { title: "B", imageKey: key("b") }]))).toEqual([key("a"), key("b")]);
+    expect(Structure.pictureKeys({})).toEqual([]);
+  });
+
+  it("forgets every key of a note the AI wrote, whatever it claimed", () => {
+    const n = build([{ title: "A", imageKey: key("a") }]);
+    Structure.clearPictures(n);
+    expect(Structure.pictureKeys(n)).toEqual([]);
+  });
+
+  it("keeps only the keys in the note's own folder", () => {
+    const n = build([{ title: "A", imageKey: key("a") }, { title: "B", imageKey: "lesson-notes/7/10/diagrams/bbbbbbbbbbbbbbbb.png" }]);
+    Structure.keepPicturesUnder(n, Structure.diagramPrefix(7, 9));
+    expect(Structure.pictureKeys(n)).toEqual([key("a")]);
+    expect(Structure.diagramPrefix(7, 9)).toBe("lesson-notes/7/9/diagrams/");
+  });
+
+  describe("after the AI rewrites the note", () => {
+    it("gives each diagram its picture back when the title still agrees, wherever the diagram moved to", () => {
+      const before = build([{ title: "A leaf", imageKey: key("a") }, { title: "A stoma", imageKey: key("b") }]);
+      const after = build([{ title: "a stoma" }, { title: "A leaf " }]);
+
+      const dropped = Structure.carryPictures(after, before);
+
+      expect(after.presentation[0].diagram.imageKey).toBe(key("b"));
+      expect(after.presentation[1].diagram.imageKey).toBe(key("a"));
+      expect(dropped).toEqual([]);
+    });
+
+    it("gives no picture to a diagram that is about something else now, and reports the old picture as dropped", () => {
+      const before = build([{ title: "A leaf", imageKey: key("a") }]);
+      const after = build([{ title: "The heart" }]);
+
+      expect(Structure.carryPictures(after, before)).toEqual([key("a")]);
+      expect(after.presentation[0].diagram.imageKey).toBe("");
+    });
+
+    it("reports the picture of a diagram the AI removed", () => {
+      const before = build([{ title: "A leaf", imageKey: key("a") }]);
+      expect(Structure.carryPictures(build([null]), before)).toEqual([key("a")]);
+    });
+
+    it("never gives one picture to two diagrams", () => {
+      const before = build([{ title: "A leaf", imageKey: key("a") }]);
+      const after = build([{ title: "A leaf" }, { title: "A leaf" }]);
+      Structure.carryPictures(after, before);
+      expect(Structure.pictureKeys(after)).toEqual([key("a")]);
+    });
+  });
+});

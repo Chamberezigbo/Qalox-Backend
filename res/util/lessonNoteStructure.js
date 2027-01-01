@@ -39,6 +39,10 @@ const LIMITS = {
   assignment: 15,
   references: 10,
   warnings: 20,
+  diagramLabels: 25,
+  diagramSteps: 12,
+  /** The longest a picture's key may be; a real one is about 60 characters. */
+  imageKey: 200,
 };
 
 /**
@@ -188,6 +192,35 @@ function normalizeTable(raw) {
   return { caption: cleanText(raw.caption, LIMITS.short), headers, rows };
 }
 
+/**
+ * A picture key names a file in storage. Only a plain path is kept: letters, digits and / _ . - with no ".." in it.
+ * Whether the file belongs to THIS note is decided by the controller, which knows the note; this only refuses junk.
+ */
+const SAFE_IMAGE_KEY = /^[A-Za-z0-9][A-Za-z0-9/_.-]*$/;
+
+function cleanImageKey(value) {
+  const key = cleanText(value, LIMITS.imageKey);
+  return key && SAFE_IMAGE_KEY.test(key) && !key.includes("..") ? key : "";
+}
+
+/**
+ * A diagram the teacher will show: what it is, what it looks like, the parts to label, how to draw it on the board,
+ * and, once the teacher has attached or asked for one, the picture itself (imageKey). The AI never writes imageKey.
+ */
+function normalizeDiagram(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const diagram = {
+    title: cleanText(raw.title, LIMITS.short),
+    whatToDraw: cleanText(raw.whatToDraw, LIMITS.activity),
+    labels: cleanItems(raw.labels, LIMITS.diagramLabels, LIMITS.short),
+    drawingSteps: cleanItems(raw.drawingSteps, LIMITS.diagramSteps, LIMITS.item),
+    imageKey: cleanImageKey(raw.imageKey),
+  };
+  return diagram.title || diagram.whatToDraw || diagram.labels.length || diagram.drawingSteps.length || diagram.imageKey
+    ? diagram
+    : null;
+}
+
 function normalizeStep(raw) {
   if (!raw || typeof raw !== "object") return null;
   const step = {
@@ -199,11 +232,12 @@ function normalizeStep(raw) {
       .filter(Boolean)
       .slice(0, LIMITS.examples),
     table: normalizeTable(raw.table),
+    diagram: normalizeDiagram(raw.diagram),
     teacherActivity: cleanText(raw.teacherActivity, LIMITS.activity),
     studentActivity: cleanText(raw.studentActivity, LIMITS.activity),
   };
   const hasAnything =
-    step.heading || step.explanation || step.keyPoints.length || step.examples.length || step.table ||
+    step.heading || step.explanation || step.keyPoints.length || step.examples.length || step.table || step.diagram ||
     step.teacherActivity || step.studentActivity;
   return hasAnything ? step : null;
 }
@@ -353,6 +387,14 @@ function renderNoteMarkdown(note) {
         step.table.rows.forEach((r) => out.push(`- ${r.cells.join(" | ")}`));
       }
 
+      if (step.diagram) {
+        const d = step.diagram;
+        out.push("", `**Diagram: ${d.title || "Diagram"}**`);
+        if (d.whatToDraw) out.push(d.whatToDraw);
+        if (d.labels.length) out.push(`Label: ${d.labels.join(", ")}`);
+        d.drawingSteps.forEach((s, k) => out.push(`${k + 1}. ${s}`));
+      }
+
       if (step.teacherActivity) out.push("", `**Teacher's activity:** ${step.teacherActivity}`);
       if (step.studentActivity) out.push("", `**Students' activity:** ${step.studentActivity}`);
     });
@@ -390,6 +432,59 @@ function toLegacyFields(note) {
     content: renderNoteMarkdown(note),
   };
 }
+
+/** Every picture the note holds, in order of the steps. */
+function pictureKeys(note) {
+  return (note?.presentation || []).map((step) => step?.diagram?.imageKey).filter(Boolean);
+}
+
+/** A note as the AI sees it or writes it has no pictures: they are the teacher's, and the AI cannot produce a key. */
+function clearPictures(note) {
+  for (const step of note?.presentation || []) if (step?.diagram) step.diagram.imageKey = "";
+  return note;
+}
+
+/** Keeps only the pictures stored under `prefix`: the folder of this one note. Anything else is someone else's file. */
+function keepPicturesUnder(note, prefix) {
+  for (const step of note?.presentation || []) {
+    const d = step?.diagram;
+    if (d?.imageKey && !d.imageKey.startsWith(prefix)) d.imageKey = "";
+  }
+  return note;
+}
+
+const sameTitle = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+/**
+ * After the AI has rewritten a note, gives each diagram its old picture back. A diagram gets the picture of the old
+ * diagram at the same step when the titles agree, else of any unused old diagram with the same title. A diagram the AI
+ * changed beyond recognition keeps no picture, so a picture never sits under a description of something else.
+ *
+ * @returns {string[]} the keys of old pictures that found no home (the caller deletes those files)
+ */
+function carryPictures(revised, previous) {
+  const old = (previous?.presentation || []).map((s) => s?.diagram).filter((d) => d?.imageKey);
+  const used = new Set();
+  const take = (d, candidates) => {
+    const hit = candidates.find((o) => !used.has(o.imageKey) && sameTitle(o.title, d.title));
+    if (hit) {
+      used.add(hit.imageKey);
+      d.imageKey = hit.imageKey;
+    }
+  };
+  (revised?.presentation || []).forEach((step, index) => {
+    const d = step?.diagram;
+    if (!d) return;
+    d.imageKey = "";
+    const same = previous?.presentation?.[index]?.diagram;
+    if (same?.imageKey) take(d, [same]);
+    if (!d.imageKey) take(d, old);
+  });
+  return old.filter((o) => !used.has(o.imageKey)).map((o) => o.imageKey);
+}
+
+/** The folder in storage that holds the pictures of one note. */
+const diagramPrefix = (schoolId, noteId) => `lesson-notes/${schoolId}/${noteId}/diagrams/`;
 
 /** How much the note has to say, in characters: the validator's measure of "enough content". */
 function noteTextLength(note) {
@@ -430,6 +525,12 @@ module.exports = {
   toWeekNumber,
   normalizeInfo,
   normalizeStructuredNote,
+  normalizeDiagram,
+  pictureKeys,
+  clearPictures,
+  keepPicturesUnder,
+  carryPictures,
+  diagramPrefix,
   applyTeacherEdits,
   renderNoteMarkdown,
   toLegacyFields,

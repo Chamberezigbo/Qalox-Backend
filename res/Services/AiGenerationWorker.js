@@ -219,6 +219,7 @@ async function processJob({ jobId }) {
     // The generator reports its own stages (drafting, checking, fixing, checking the answers).
     const { parsed, structured, usage } = await GeminiTextService.generateLessonNote({
       teacherBrief,
+      referenceBook: params.referenceBook,
       schemeText: job.schemeOfWork.extractedText,
       className,
       subjectName: job.subject?.name || "",

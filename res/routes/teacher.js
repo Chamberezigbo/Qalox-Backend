@@ -180,6 +180,9 @@ router.get("/lesson-notes/generate/:jobId", teacherAuthMiddleware, lessonNoteCon
 router.get("/lesson-notes", teacherAuthMiddleware, lessonNoteController.listLessonNotes);
 router.get("/lesson-notes/:id", teacherAuthMiddleware, lessonNoteController.getLessonNote);
 router.patch("/lesson-notes/:id", teacherAuthMiddleware, lessonNoteController.updateLessonNote);
+router.post("/lesson-notes/:id/diagram-images", teacherAuthMiddleware, uploadExamPaperImages.single("image"), lessonNoteController.uploadDiagramImage);
+router.post("/lesson-notes/:id/diagram-images/draw", teacherAuthMiddleware, lessonNoteController.drawDiagramImage);
+router.get("/lesson-notes/:id/diagram-images/file", teacherAuthMiddleware, lessonNoteController.getDiagramImageFile);
 router.delete("/lesson-notes/:id", teacherAuthMiddleware, lessonNoteController.deleteLessonNote);
 router.get("/ai/credits", teacherAuthMiddleware, lessonNoteController.getAiCredits);
 

@@ -164,12 +164,14 @@ async function chatTurn({ history, paper, images = [], className, subjectName, t
 
 /**
  * Draws one diagram. Returns the PNG/JPEG bytes, or throws a readable Error.
+ * @param {string} prompt what to draw
+ * @param {{ style?: string }} [options] style replaces the standing description of the look (the exam paper's by default)
  * @returns {Promise<{ buffer: Buffer, mimeType: string }>}
  */
-async function generateImage(prompt) {
+async function generateImage(prompt, { style } = {}) {
   const model = process.env.GEMINI_IMAGE_MODEL || DEFAULT_IMAGE_MODEL;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${Gemini.getApiKey()}`;
-  const styled = `A clear, clean, black-and-white educational line diagram for an exam paper, white background, no decorative colours, labels in legible capital letters where needed. ${prompt}`;
+  const styled = `${style || "A clear, clean, black-and-white educational line diagram for an exam paper, white background, no decorative colours, labels in legible capital letters where needed."} ${prompt}`;
 
   let response;
   try {

@@ -22,6 +22,7 @@ jest.mock("../Services/AiCreditService", () => ({
   estimateTokensFromText: jest.fn((t: string) => Math.ceil((t?.length ?? 0) / 4)),
 }));
 jest.mock("../Services/AiGenerationWorker", () => ({ processJob: jest.fn(() => Promise.resolve()) }));
+jest.mock("../Services/LessonNoteDiagramService", () => ({ deletePictures: jest.fn(() => Promise.resolve()) }));
 jest.mock("../Services/GeminiTextService", () => {
   const actual = jest.requireActual("../Services/GeminiTextService");
   return {
@@ -91,6 +92,34 @@ describe("startChat", () => {
     expect(out.data.messages[0]).toMatchObject({ role: "model", content: TURN.reply });
     expect(credits.trueUpCredits).toHaveBeenCalledWith(7, 5, TURN.usage);
     expect(gemini.chatTurn.mock.calls[0][0].history).toHaveLength(1);
+  });
+
+  it("puts the teacher's textbook in the opening message, which every later turn carries", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    await run(controller.startChat, { body: { ...body, referenceBook: "Essential Biology" } });
+
+    const opening = gemini.chatTurn.mock.calls[0][0].history[0].content;
+    expect(opening).toContain("reference textbook is Essential Biology");
+    expect(mockPrisma.lessonNoteChat.create.mock.calls[0][0].data.messages.create[0].content).toBe(opening);
+  });
+
+  it("leaves the opening message as it was when no textbook is named", async () => {
+    gemini.chatTurn.mockResolvedValue(TURN);
+    mockPrisma.lessonNoteChat.create.mockImplementation(async ({ data }: any) => ({
+      id: 20, status: "open",
+      messages: data.messages.create.map((m: any, i: number) => ({ id: i + 1, createdAt: new Date(), ...m })),
+    }));
+
+    await run(controller.startChat, { body });
+
+    expect(gemini.chatTurn.mock.calls[0][0].history[0].content).toBe(
+      "I want to write a lesson note on Photosynthesis. Ask me what you need to know."
+    );
   });
 
   it("stores the week as text, and tells the AI the week and the sub-topic", async () => {
@@ -287,6 +316,7 @@ describe("generateFromChat", () => {
       weekRange: null,
       lessonDate: "2026-12-28",
       duration: null,
+      referenceBook: "",
       chatId: 20,
     });
     expect(data.model).toBe("test-note-model");
@@ -295,6 +325,13 @@ describe("generateFromChat", () => {
     mockPrisma.lessonNoteChat.findFirst.mockResolvedValue({ ...CHAT, topic: null, weekRange: "Week 7" });
     await run(controller.generateFromChat, { params: { id: "20" } });
     expect(JSON.parse(mockPrisma.aiGenerationJob.create.mock.calls[0][0].data.inputParamsJson)).toMatchObject({ weekNumber: 7, weekRange: "Week 7" });
+  });
+
+  it("records the textbook the client sends again, for the worker", async () => {
+    await run(controller.generateFromChat, { params: { id: "20" }, body: { weekNumber: 5, referenceBook: "Essential Biology" } });
+
+    const data = mockPrisma.aiGenerationJob.create.mock.calls[0][0].data;
+    expect(JSON.parse(data.inputParamsJson).referenceBook).toBe("Essential Biology");
   });
 
   it("will not write a note that names neither a week nor a topic", async () => {
@@ -414,6 +451,19 @@ describe("refineNote", () => {
       expect(data).not.toHaveProperty("source");
       expect(body.data.note.structuredJson).toBe(data.structuredJson);
       expect(credits.trueUpCredits).toHaveBeenCalledWith(7, 5, revised.usage);
+    });
+
+    it("deletes the pictures of diagrams the revision removed, after saving the note, and none when none were dropped", async () => {
+      const pictures = require("../Services/LessonNoteDiagramService");
+      gemini.refineStructuredNote.mockResolvedValue({ ...revised, droppedPictures: ["lesson-notes/7/9/diagrams/aaaaaaaaaaaaaaaa.png"] });
+
+      await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "remove the diagram" } });
+      expect(pictures.deletePictures).toHaveBeenCalledWith(["lesson-notes/7/9/diagrams/aaaaaaaaaaaaaaaa.png"]);
+
+      pictures.deletePictures.mockClear();
+      gemini.refineStructuredNote.mockResolvedValue({ ...revised, droppedPictures: [] });
+      await run(controller.refineNote, { params: { id: "20" }, body: { instruction: "shorter" } });
+      expect(pictures.deletePictures).not.toHaveBeenCalled();
     });
 
     it("reserves it like writing a note, because the same checks run, plus the note it reads", async () => {

@@ -5,6 +5,7 @@ const AiCreditService = require("../../Services/AiCreditService");
 const AiGenerationWorker = require("../../Services/AiGenerationWorker");
 const GeminiTextService = require("../../Services/GeminiTextService");
 const LessonNoteGenerator = require("../../Services/LessonNoteGenerator");
+const DiagramPictures = require("../../Services/LessonNoteDiagramService");
 const { buildSchemeWindow } = require("../../util/schemeWindow");
 const { readLessonInput, weekText, weekFromRange } = require("../../util/lessonNoteRequest");
 
@@ -154,7 +155,7 @@ const asHistory = (messages) => messages.map(({ role, content }) => ({ role, con
 
 /**
  * POST /api/teacher/lesson-notes/chats
- * Body: { classId, subjectId, topic?, subTopic?, weekNumber?, weekRange?, duration? }
+ * Body: { classId, subjectId, topic?, subTopic?, weekNumber?, weekRange?, duration?, referenceBook? }
  * The chat stores the topic, the week (as text) and the duration. The sub-topic only
  * shapes the opening question; the client sends it again when it asks for the note.
  */
@@ -193,7 +194,9 @@ exports.startChat = async (req, res, next) => {
     // has something to answer, and the answer is its first question.
     const subTopicNote = lesson.subTopic ? ` (sub-topic: ${lesson.subTopic})` : "";
     const aboutTopic = topic || (weekRange ? `the topic the scheme of work lists for ${weekRange}` : "the next topic in the scheme of work");
-    const opening = `I want to write a lesson note on ${aboutTopic}${subTopicNote}. Ask me what you need to know.`;
+    // The textbook goes into the opening message, which every later turn of the chat carries, so the AI never forgets it.
+    const bookNote = lesson.referenceBook ? ` My school's reference textbook is ${lesson.referenceBook}.` : "";
+    const opening = `I want to write a lesson note on ${aboutTopic}${subTopicNote}.${bookNote} Ask me what you need to know.`;
     const history = [{ role: "user", content: opening }];
 
     const { result, charged } = await billedCall(
@@ -457,6 +460,7 @@ exports.generateFromChat = async (req, res, next) => {
             weekRange: chat.weekRange,
             lessonDate: lesson.lessonDate,
             duration: chat.duration,
+            referenceBook: lesson.referenceBook,
             chatId: chat.id,
           }),
           status: "queued",
@@ -601,6 +605,9 @@ exports.refineNote = async (req, res, next) => {
 
     const { result, charged } = billed;
     const updated = await prisma.lessonNote.update({ where: { id: note.id }, data });
+
+    // A picture whose diagram the revision removed or rewrote beyond recognition is no longer the note's.
+    if (result.droppedPictures?.length) await DiagramPictures.deletePictures(result.droppedPictures);
 
     await prisma.lessonNoteChatMessage.createMany({
       data: [
